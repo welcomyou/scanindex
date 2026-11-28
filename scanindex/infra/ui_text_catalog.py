@@ -563,6 +563,15 @@ UI_TEXT_PAIRS: tuple[tuple[str, str], ...] = (
     ("Delete signature template", "Xóa mẫu chữ ký"),
     ("Unable to connect to TSA", "Không kết nối được TSA"),
     ("Retry TSA", "Thử lại TSA"),
+    (
+        "If you agree, the current file will be re-signed using the "
+        "computer's clock; the remaining files in this signing run will use "
+        "it too. Successfully signed files are kept as they are. You may be "
+        "asked for the PIN again when re-signing.",
+        "Nếu đồng ý, tệp hiện tại sẽ được ký lại bằng giờ máy; các tệp còn "
+        "lại trong lượt ký cũng dùng giờ máy. Các tệp đã ký thành công được "
+        "giữ nguyên. Có thể cần nhập PIN lại khi ký lại.",
+    ),
     ("Missing digital-signing library", "Thiếu thư viện ký số"),
     ("TSA server:", "Máy chủ TSA:"),
     ("Template:", "Mẫu:"),
@@ -1351,8 +1360,10 @@ UI_RENAME_TREE_TEXT_PAIRS: tuple[tuple[str, str], ...] = (
      "Mã phông mới (mục lục, hồ sơ, PDF đổi theo):"),
     ("New catalog number (exactly 2 digits; dossiers and PDF files follow):",
      "Số mục lục mới (bắt buộc đúng 2 chữ số; hồ sơ, PDF đổi theo):"),
-    ("New dossier number (exactly 4 digits; or paste the full 4-segment name):",
-     "Số hồ sơ mới (bắt buộc đúng 4 chữ số; hoặc dán cả tên 4 đoạn):"),
+    ("New dossier number (4 digits plus one duplicate-suffix letter, "
+     "e.g. 0001a; or paste the full 4-segment name):",
+     "Số hồ sơ mới (4 chữ số, có thể thêm 1 ký tự số trùng "
+     "vd 0001a; hoặc dán cả tên 4 đoạn):"),
     ("New order number (exactly 3 digits, e.g. 001):",
      "Số thứ tự mới (bắt buộc đúng 3 chữ số, ví dụ 001):"),
     ("<span style='color:#f87171;'>✖ {}</span>",
@@ -1445,8 +1456,10 @@ UI_RENAME_TREE_TEXT_PAIRS: tuple[tuple[str, str], ...] = (
      "trong tên hồ sơ/file: {}"),
     ("Catalog number must be exactly 2 digits (e.g. 01) — received: {}",
      "Mục lục bắt buộc phải là đúng 2 chữ số (ví dụ: 01) — nhận được: {}"),
-    ("Dossier number must be exactly 4 digits (e.g. 0001) — received: {}",
-     "Hồ sơ bắt buộc phải là đúng 4 chữ số (ví dụ: 0001) — nhận được: {}"),
+    ("Dossier number must be 4 digits plus one duplicate-suffix letter "
+     "(e.g. 0001 or 0001a) — received: {}",
+     "Hồ sơ phải là 4 chữ số và ký tự số trùng nếu có "
+     "(ví dụ: 0001 hoặc 0001a) — nhận được: {}"),
     # Lỗi nghiệp vụ — plan_folder_rename
     ("Invalid folder path.", "Đường dẫn thư mục không hợp lệ."),
     ("Only folders on the 4 levels can be renamed: Identity code, Fonds, "
@@ -1764,7 +1777,9 @@ UI_DIGITIZATION_AUDIT_TEXT_PAIRS: tuple[tuple[str, str], ...] = (
      "không khớp quy ước <MãĐĐ>-<Phông>-<Mục lục 2 số>-<ĐVBC 4 số và ký tự trùng nếu có>-<Trang 3 số>.tif"),
     ("page numbers must start at 001", "số trang phải bắt đầu từ 001"),
     ("catalog must be exactly two digits", "mục lục phải là đúng 2 chữ số"),
-    ("dossier must be exactly four digits", "hồ sơ phải là đúng 4 chữ số"),
+    ("dossier must be 4 digits and the duplicate-unit letter if any "
+     "(e.g. 0123a)",
+     "hồ sơ phải là 4 chữ số và ký tự số trùng nếu có (vd 0123a)"),
     ("order must be exactly three digits", "số thứ tự phải là đúng 3 chữ số"),
     ("parent folder does not match the four-part dossier convention",
      "thư mục chứa không đúng quy ước hồ sơ 4 đoạn"),
