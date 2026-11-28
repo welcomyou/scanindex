@@ -14,6 +14,11 @@ CSDL_SOHOA với icon màu tương tự; KHÔNG đổi tên / kéo thả / sửa
     vàng, chưa xác định = xám. Ký số là tùy chọn — không tính vào chip.
   * Dưới thẻ: một hàng mô tả dài (chế độ màu, bộ nén, số trang, dung
     lượng, PDF/A, ghi chú kết luận, cảnh báo ⚠) — chỉ mô tả file.
+  * Nhãn tổng kết "N file không đạt · M file chưa xác định" kèm nút ◀/▶:
+    bấm nhảy lần lượt qua các file trượt/chưa xác định (vòng tròn, vị trí
+    i/N hiện cạnh nhãn) — cây tự bung nhánh cha, chọn file và panel
+    preview mở luôn file đó, không phải dò từng hồ sơ. Mủi tên hiện ngay
+    khi tìm thấy file lỗi đầu tiên trong lúc quét nền.
   * Chạy nền: thẩm định tất cả PDF + TIFF (.tif) dưới thư mục gốc — file
     trượt tiêu chí nặng (PDF: Scan màu/DPI; TIFF: Scan màu/DPI/1 trang/
     nén lossy) được gắn dấu " !" sau tên + tô đỏ trên cây. Thẩm định chạy
@@ -39,10 +44,10 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QPixmap
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QFileDialog, QFrame, QGridLayout,
-    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QProgressBar,
-    QPushButton, QSplitter, QStackedWidget, QTreeWidget, QTreeWidgetItem,
-    QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QCheckBox, QFileDialog, QFrame,
+    QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu,
+    QMessageBox, QProgressBar, QPushButton, QSplitter, QStackedWidget,
+    QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from scanindex.core import digitization_audit as da
@@ -73,7 +78,11 @@ _SETTINGS_FILE = os.path.join(
 # chưa đổi chỉ còn liệt kê + đối chiếu size+mtime_ns, không audit lại file.
 _QUICK_CACHE_FILE = os.path.join(
     get_base_dir(), "config", "digitization_audit_quick_cache.json")
-_QUICK_CACHE_VERSION = 1            # đổi cấu trúc entry thì tăng — đọc bỏ hết
+_QUICK_CACHE_VERSION = 3            # đổi cấu trúc entry THAY ĐỔI KẾT LUẬN
+# của engine (v3: ảnh Indexed/bảng màu RGB được nhận là ảnh màu — kết
+# luận color_ok cũ lưu trong cache là sai) thì tăng — đọc bỏ hết.
+# Cache quick chỉ hợp lệ cùng trạng thái check hình học: kết quả đo lúc
+# check tắt không thể tái dụng cho lượt bật (và ngược lại).
 _QUICK_CACHE_MAX_ENTRIES = 200_000  # trần entry — chặn file phình vô hạn
 
 _ROLE_REL = Qt.ItemDataRole.UserRole          # path posix tương đối root
@@ -118,12 +127,13 @@ _COLOR_FAIL_FG = _STATUS_LOOK["fail"][0]
 # Cache quick trên đĩa
 # --------------------------------------------------------------------------- #
 
-def _load_quick_cache(path: str = _QUICK_CACHE_FILE) -> dict:
+def _load_quick_cache(path: str = _QUICK_CACHE_FILE,
+                      geometry_check: bool = False) -> dict:
     """Đọc cache quick: abs path → entry thô ``{"t","s","m","r"}`` (chưa
     dựng dataclass — dựng lười đúng file khớp để đỡ tốn với kho lớn).
 
-    Chỉ gọi ở worker thread (file có thể vài chục MB). Sai version/policy
-    hoặc file hỏng → trả rỗng, coi như không có cache."""
+    Chỉ gọi ở worker thread (file có thể vài chục MB). Sai version/policy/
+    cờ hình học hoặc file hỏng → trả rỗng, coi như không có cache."""
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -132,6 +142,7 @@ def _load_quick_cache(path: str = _QUICK_CACHE_FILE) -> dict:
     if (not isinstance(data, dict)
             or data.get("v") != _QUICK_CACHE_VERSION
             or data.get("policy") != _AUDIT_POLICY
+            or bool(data.get("geometry_check")) != bool(geometry_check)
             or not isinstance(data.get("entries"), dict)):
         return {}
     return data["entries"]
@@ -150,7 +161,8 @@ def _revive_quick_result(raw: dict):
         return None
 
 
-def _save_quick_cache(entries: dict, path: str = _QUICK_CACHE_FILE) -> None:
+def _save_quick_cache(entries: dict, path: str = _QUICK_CACHE_FILE,
+                      geometry_check: bool = False) -> None:
     """Ghi nguyên file cache (merge do caller lo) — ghi temp rồi replace để
     crash giữa chừng không mất file cũ. Lỗi đĩa bỏ qua: cache chỉ là tối ưu."""
     tmp = f"{path}.{os.getpid()}.tmp"
@@ -159,6 +171,7 @@ def _save_quick_cache(entries: dict, path: str = _QUICK_CACHE_FILE) -> None:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"v": _QUICK_CACHE_VERSION,
                        "policy": _AUDIT_POLICY,
+                       "geometry_check": bool(geometry_check),
                        "entries": entries}, f,
                       ensure_ascii=False, separators=(",", ":"))
         os.replace(tmp, path)
@@ -201,13 +214,15 @@ class _TreeAuditWorker(QThread):
 
     def __init__(self, root: Path, pool: "ap.AuditPool | None" = None,
                  reuse: dict | None = None, parent=None,
-                 cache_path: str | None = None):
+                 cache_path: str | None = None,
+                 geometry_check: bool = False):
         super().__init__(parent)
         self._root = root
         self._pool = pool
         self._reuse = reuse or {}        # abs path → (size, mtime_ns, result)
         self._cache_path = cache_path    # cache đĩa: kết quả sống qua phiên
         self._disk_entries: dict = {}    # entry thô đĩa nạp được lúc chạy
+        self._geometry = bool(geometry_check)  # đo nghiêng + lật ngược
         self._cancel = False
 
     def cancel(self):
@@ -320,8 +335,10 @@ class _TreeAuditWorker(QThread):
 
         # Nạp cache đĩa SAU khi liệt kê (file vài chục MB, không cản walk):
         # file chưa đổi từ lượt trước — kể cả phiên app trước — không audit.
+        # Cache chỉ hợp lệ cùng cờ hình học của lượt này.
         if self._cache_path:
-            self._disk_entries = _load_quick_cache(self._cache_path)
+            self._disk_entries = _load_quick_cache(
+                self._cache_path, geometry_check=self._geometry)
 
         # ---- nhanh: tái sử dụng kết quả quick hợp lệ của phiên + đĩa ----
         pending: list[Path] = []
@@ -475,7 +492,8 @@ class _TreeAuditWorker(QThread):
         try:
             futures = self._pool.map_chunks(
                 [str(p) for p in pending], quick=True,
-                policy=_AUDIT_POLICY, chunk=chunk)
+                policy=_AUDIT_POLICY, chunk=chunk,
+                geometry=self._geometry)
         except Exception:
             return None
         from concurrent.futures import FIRST_COMPLETED, wait
@@ -545,7 +563,8 @@ class _TreeAuditWorker(QThread):
                 result = da.audit_file(
                     str(path), quick=True, policy=_AUDIT_POLICY,
                     cancel_cb=lambda: self._cancel,
-                    sibling_cache=sibling_cache)
+                    sibling_cache=sibling_cache,
+                    geometry_check=self._geometry)
                 if self._cancel:
                     return
                 yield path, result
@@ -563,10 +582,11 @@ class _AuditWorker(QThread):
     done = Signal(str, object)  # (path, PdfAuditResult | TiffAuditResult)
 
     def __init__(self, path: str, pool: "ap.AuditPool | None" = None,
-                 parent=None):
+                 parent=None, geometry_check: bool = False):
         super().__init__(parent)
         self._path = path
         self._pool = pool
+        self._geometry = bool(geometry_check)
         self._future = None
 
     def cancel(self):
@@ -579,12 +599,14 @@ class _AuditWorker(QThread):
         if self._pool is not None and self._pool.ensure_started():
             try:
                 self._future = self._pool.submit_one(
-                    self._path, quick=False, policy=_AUDIT_POLICY)
+                    self._path, quick=False, policy=_AUDIT_POLICY,
+                    geometry=self._geometry)
                 result = self._future.result()
             except Exception:
                 result = None
         if result is None or self._future is None or self._future.cancelled():
-            result = da.audit_file(self._path, policy=_AUDIT_POLICY)
+            result = da.audit_file(self._path, policy=_AUDIT_POLICY,
+                                   geometry_check=self._geometry)
         self.done.emit(self._path, result)
 
 
@@ -644,6 +666,21 @@ class _CheckCard(QFrame):
 # Tiện ích
 # --------------------------------------------------------------------------- #
 
+def _result_unknown(result) -> bool:
+    """Kết quả 'chưa xác định': lỗi đọc file hoặc thiếu dữ liệu kết luận
+    (màu/DPI chưa đo được; TIFF thiếu metadata số trang/nén) — khớp logic
+    đếm 'unknown' của _TreeAuditWorker."""
+    if getattr(result, "error", ""):
+        return True
+    if result.color_ok is None or result.dpi_ok is None:
+        return True
+    if isinstance(result, da.TiffAuditResult) and (
+            result.single_page_ok is None
+            or result.compression_status == "unknown"):
+        return True
+    return False
+
+
 def _fmt_size(n: int) -> str:
     """Đọc được: '845 B', '12,3 MB', '1,4 GB' (thập phân kiểu VN)."""
     v = float(n)
@@ -698,6 +735,9 @@ class DigitizationAuditScreen(ScreenContent):
         self._audit_seq = 0                   # kết quả cũ đến sau thì bỏ
         self._tree_mark_seq = 0               # vô hiệu mark của worker cũ
         self._bad_rels: set[str] = set()      # rel các file trượt nặng
+        self._unknown_rels: set[str] = set()  # rel các file chưa xác định
+        self._review_rels: list[str] = []     # thứ tự ◀/▶: không đạt + chưa xác định
+        self._review_index = -1               # chưa nhảy tới file nào
         self._item_by_rel: dict = {}          # rel → item file trên cây
         self._current_pdf_abs: str | None = None
         self._preview_pixmap = None           # QPixmap gốc của preview TIFF
@@ -794,7 +834,71 @@ class DigitizationAuditScreen(ScreenContent):
         self.lbl_audit_stats.setStyleSheet(
             f"color: {COLOR_TEXT_SECONDARY}; font: 12px '{FONT_UI}';"
         )
-        h.addWidget(self.lbl_audit_stats)
+        # Điều hướng file không đạt / chưa xác định: ◀ nhãn tổng kết ▶.
+        # Bấm mũi tên nhảy tới file kế/trước trong danh sách (vòng tròn) —
+        # cây bung nhánh cha, chọn file và preview mở theo. Cả cụm ẩn khi
+        # kho đạt hết hoặc chưa quét.
+        self._review_nav = QWidget()
+        self._review_nav.setStyleSheet("background: transparent;")
+        nav = QHBoxLayout(self._review_nav)
+        nav.setContentsMargins(0, 0, 0, 0)
+        nav.setSpacing(3)
+        nav_btn_qss = (
+            f"QPushButton {{ background: {COLOR_SURFACE};"
+            f" color: {COLOR_ACCENT}; border: 1px solid {COLOR_BORDER};"
+            f" padding: 0; border-radius: {RADIUS_MD}px;"
+            f" font: 600 12px '{FONT_UI}'; }}"
+            f"QPushButton:hover {{ background: {COLOR_PANEL};"
+            f" border-color: {COLOR_ACCENT}; }}"
+            f"QPushButton:pressed {{ background: {COLOR_ACCENT};"
+            f" color: white; }}"
+        )
+        self.btn_prev_review = QPushButton("◀")
+        self.btn_prev_review.setFixedSize(26, 26)
+        self.btn_prev_review.setToolTip(translations.localize_text(
+            "File không đạt / chưa xác định trước"))
+        self.btn_prev_review.setStyleSheet(nav_btn_qss)
+        self.btn_prev_review.clicked.connect(
+            lambda: self._goto_review_file(-1))
+        self.btn_next_review = QPushButton("▶")
+        self.btn_next_review.setFixedSize(26, 26)
+        self.btn_next_review.setToolTip(translations.localize_text(
+            "File không đạt / chưa xác định sau"))
+        self.btn_next_review.setStyleSheet(nav_btn_qss)
+        self.btn_next_review.clicked.connect(
+            lambda: self._goto_review_file(1))
+        self.lbl_review_pos = QLabel("")
+        self.lbl_review_pos.setStyleSheet(
+            f"color: {COLOR_TEXT_SECONDARY}; font: 600 11px '{FONT_UI}';"
+            " background: transparent;"
+        )
+        nav.addWidget(self.btn_prev_review)
+        nav.addWidget(self.lbl_audit_stats)
+        nav.addWidget(self.lbl_review_pos)
+        nav.addWidget(self.btn_next_review)
+        self._review_nav.setVisible(False)
+        h.addWidget(self._review_nav)
+
+        # Check hình học trang (mặc định TẮT): đo nghiêng nhỏ + phát hiện
+        # lật ngược 180°. Nội dung in ngang 90°/270° trên giấy dọc là hợp
+        # lệ, không tính là lỗi. Bật/tắt làm rà soát chạy lại (kèm cache cũ
+        # bị bỏ vì thiếu/thừa phép đo này).
+        self.chk_geometry = QCheckBox(
+            translations.localize_text("Kiểm tra nghiêng / lật ngược"))
+        self.chk_geometry.setChecked(False)
+        self.chk_geometry.setToolTip(translations.localize_text(
+            "Đo góc nghiêng trang (≤0,5° đạt · 0,5–2° cảnh báo · >2° trượt, "
+            "gắn dấu ❗ trên cây), phát hiện trang bị lật ngược 180° và trang "
+            "khổ ngang chứa nội dung dọc (quét xoay 90°). Nội dung in ngang "
+            "(90°/270°) trên giấy dọc vẫn đạt. Bật sẽ làm rà soát chậm hơn "
+            "khoảng 0,2–0,5 giây mỗi trang."))
+        self.chk_geometry.setStyleSheet(
+            f"QCheckBox {{ color: {COLOR_TEXT_SECONDARY};"
+            f" font: 12px '{FONT_UI}'; }}"
+            f"QCheckBox::indicator {{ width: 16px; height: 16px; }}"
+        )
+        self.chk_geometry.toggled.connect(self._on_geometry_toggled)
+        h.addWidget(self.chk_geometry)
 
         # Thanh tiến độ quét nền + nút dừng (ẩn khi không chạy). Bar hiển
         # thị % ngay trên bar: chạy chạy khi còn liệt kê file, có % ngay
@@ -973,9 +1077,14 @@ class DigitizationAuditScreen(ScreenContent):
         self.card_ocr = _CheckCard("Đã OCR")
         self.card_sign = _CheckCard("Ký số")
         self.card_name = _CheckCard("Đặt tên đúng")
+        # Thẻ hình học trang — chỉ hiện khi cấu hình bật check (ẩn hoàn
+        # toàn khi tắt để khung 6 thẻ giữ nguyên như cũ).
+        self.card_geometry = _CheckCard("Trang nghiêng")
+        self.card_geometry.setVisible(False)
         self._check_cards = (self.card_color, self.card_dpi,
                              self.card_compression, self.card_ocr,
-                             self.card_sign, self.card_name)
+                             self.card_sign, self.card_name,
+                             self.card_geometry)
         # Min width theo giá trị dài nhất ("Không đảm bảo") để thẻ không
         # bị lệch kích thước khi chia chỗ trong layout.
         fm = QFontMetrics(self._card_value_font())
@@ -1102,6 +1211,38 @@ class DigitizationAuditScreen(ScreenContent):
         self._reload_root()
         self._start_tree_audit()
 
+    def _on_geometry_toggled(self, checked: bool):
+        """Bật/tắt check nghiêng–lật ngược. Đang mở thư mục thì HỎI trước:
+        đổi chế độ buộc rà lại TOÀN BỘ từ đầu (kết quả đo dưới cờ cũ không
+        thể tái dụng). Từ chối → hoàn tác checkbox, không đụng cache/quét.
+        Chưa chọn thư mục thì áp dụng luôn (chỉ ảnh hưởng lượt rà sau)."""
+        if self._root is not None:
+            action = "Bật" if checked else "Bỏ"
+            answer = QMessageBox.question(
+                self,
+                translations.localize_text("Đổi cấu hình rà soát"),
+                translations.localize_text(
+                    f"{action} kiểm tra nghiêng / lật ngược sẽ rà soát lại "
+                    "TOÀN BỘ thư mục từ đầu — kết quả đã quét của cấu hình "
+                    "cũ bị bỏ, không tái dụng.\n\nTiếp tục?"),
+                QMessageBox.StandardButton.Yes
+                | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                # Hoàn tác trạng thái checkbox, chặn signal để không đệ quy.
+                self.chk_geometry.blockSignals(True)
+                self.chk_geometry.setChecked(not checked)
+                self.chk_geometry.blockSignals(False)
+                return
+        self._save_settings()
+        self._quick_results.clear()
+        self._quick_statkeys.clear()
+        self._full_cache.clear()
+        self._quick_cache_new.clear()
+        self._quick_cache_disk = {}
+        if self._root is not None:
+            self._refresh_tree()
+
     def _stop_workers(self):
         self._stop_tree_scan()
         if self._audit_worker is not None:
@@ -1139,6 +1280,11 @@ class DigitizationAuditScreen(ScreenContent):
         self.tree.clear()
         self._item_by_rel.clear()
         self._bad_rels.clear()
+        self._unknown_rels.clear()
+        self._review_rels.clear()
+        self._review_index = -1
+        self._review_nav.setVisible(False)
+        self.lbl_review_pos.setText("")
         if self._root is None:
             self.lbl_stats.setText("")
             return
@@ -1165,7 +1311,16 @@ class DigitizationAuditScreen(ScreenContent):
         audit lại — dấu được phát lại từ kết quả đã có."""
         if self._root is None:
             return
+        geometry_on = self.chk_geometry.isChecked()
         self._last_tree_counts = None
+        # Cờ hình học đổi giữa hai lượt: kết quả phiên cũ đo dưới cờ khác
+        # (thiếu/thừa phép đo) → bỏ để buộc xét lại toàn bộ.
+        if getattr(self, "_geometry_at_scan", None) is not None \
+                and self._geometry_at_scan != geometry_on:
+            self._quick_results.clear()
+            self._quick_statkeys.clear()
+            self._full_cache.clear()
+        self._geometry_at_scan = geometry_on
         # Kết quả quick của phiên → worker tái sử dụng cho file chưa đổi
         # (stat-key chốt lúc nhận kết quả, không phải bây giờ).
         reuse: dict = {}
@@ -1178,7 +1333,8 @@ class DigitizationAuditScreen(ScreenContent):
         # vì hủy QThread đang chạy → tránh crash lúc shutdown.
         self._tree_worker = _TreeAuditWorker(self._root, self._pool,
                                              reuse, parent=self,
-                                             cache_path=_QUICK_CACHE_FILE)
+                                             cache_path=_QUICK_CACHE_FILE,
+                                             geometry_check=geometry_on)
         self._tree_mark_seq += 1
         seq = self._tree_mark_seq
         w = self._tree_worker
@@ -1234,6 +1390,9 @@ class DigitizationAuditScreen(ScreenContent):
                 self._cache_save_dirty = True
                 return
             self._cache_save_busy = True
+        # Cờ hình học chốt TẠI LÚC XẾP VIỆC (GUI thread) — saver chạy nền
+        # không đụng vào widget.
+        self._cache_save_geometry = self.chk_geometry.isChecked()
         threading.Thread(target=self._quick_cache_saver,
                          daemon=True).start()
 
@@ -1251,8 +1410,10 @@ class DigitizationAuditScreen(ScreenContent):
                                        - _QUICK_CACHE_MAX_ENTRIES]:
                     del entries[k]
             # Đường dẫn đọc TẠI LÚC GỌI (không default tham số) để test
-            # monkeypatch được file cache.
-            _save_quick_cache(entries, _QUICK_CACHE_FILE)
+            # monkeypatch được file cache. Cờ hình học là snapshot lúc xếp
+            # việc ghi (xem _schedule_quick_cache_save).
+            _save_quick_cache(entries, _QUICK_CACHE_FILE,
+                              getattr(self, "_cache_save_geometry", False))
             with self._cache_save_lock:
                 if not self._cache_save_dirty:
                     self._cache_save_busy = False
@@ -1330,9 +1491,20 @@ class DigitizationAuditScreen(ScreenContent):
                         self._quick_statkeys.pop(rel, None)
             if bad:
                 self._bad_rels.add(rel)
+            unknown = not bad and _result_unknown(result)
+            if unknown:
+                self._unknown_rels.add(rel)
+            if (bad or unknown) and rel not in self._review_rels:
+                self._review_rels.append(rel)
             item = self._item_by_rel.get(rel)
             if item is not None:
                 self._apply_bad_mark(item, bad)
+        if self._review_rels:
+            # Đếm cập nhật dần trong lúc quét: mũi tên dùng được ngay từ
+            # file lỗi đầu tiên, không đợi cả lượt xong.
+            self._render_tree_summary(len(self._bad_rels),
+                                      len(self._unknown_rels))
+            self._update_review_nav()
 
     def _on_tree_stats_done(self, stats, seq: int):
         if seq != self._tree_mark_seq:
@@ -1357,6 +1529,7 @@ class DigitizationAuditScreen(ScreenContent):
         self.btn_stop_scan.setVisible(False)
         self._last_tree_counts = (bad, unknown)
         self._render_tree_summary(bad, unknown)
+        self._update_review_nav()
         w = self._tree_worker
         if w is not None:
             disk = getattr(w, "_disk_entries", None)
@@ -1399,6 +1572,63 @@ class DigitizationAuditScreen(ScreenContent):
         item.setText(0, f"{base} !" if bad else str(base))
         item.setForeground(
             0, QColor(_COLOR_FAIL_FG if bad else COLOR_TEXT))
+
+    # ------------------------------------------------ điều hướng file lỗi
+
+    def _update_review_nav(self):
+        """Cập nhật cụm ◀/▶: hiện khi còn file không đạt / chưa xác định,
+        vị trí i/N chỉ sau khi người dùng đã bấm nhảy ít nhất một lần."""
+        n = len(self._review_rels)
+        self._review_nav.setVisible(n > 0)
+        if not n:
+            self._review_index = -1
+            self.lbl_review_pos.setText("")
+            return
+        if self._review_index >= n:
+            self._review_index = n - 1   # danh sách co giữa chừng (dừng quét)
+        self.lbl_review_pos.setText(
+            f"{self._review_index + 1}/{n}" if self._review_index >= 0
+            else "")
+
+    def _goto_review_file(self, step: int):
+        """◀/▶: nhảy tới file không đạt / chưa xác định kế trước/sau (vòng
+        tròn). Chọn file trên cây qua _reveal_in_tree — currentChanged phát
+        → debounce → mở preview đúng như bấm tay trên cây."""
+        rels = self._review_rels
+        if not rels:
+            return
+        self._review_index = (self._review_index + step) % len(rels)
+        self.lbl_review_pos.setText(
+            f"{self._review_index + 1}/{len(rels)}")
+        self._reveal_in_tree(rels[self._review_index])
+
+    def _reveal_in_tree(self, rel: str):
+        """Bung (lazy) các cấp cha của file trên cây, cuộn tới giữa và
+        chọn. Cây nạp con theo nhu cầu nên phải populate từng cấp dọc
+        đường; item biến mất khỏi đĩa thì im lặng bỏ qua."""
+        if self._root is None or not rel:
+            return
+        parts = rel.split("/")
+        item = self.tree.topLevelItem(0)
+        if item is None:
+            return
+        for depth in range(len(parts)):
+            target = "/".join(parts[:depth + 1])
+            self._populate_children(item)
+            child = None
+            for i in range(item.childCount()):
+                c = item.child(i)
+                if c.data(0, _ROLE_REL) == target:
+                    child = c
+                    break
+            if child is None:
+                return          # file/thư mục cha không còn tồn tại
+            item = child
+            if depth < len(parts) - 1:
+                item.setExpanded(True)
+        self.tree.scrollToItem(
+            item, QAbstractItemView.ScrollHint.PositionAtCenter)
+        self.tree.setCurrentItem(item)
 
     # ------------------------------------------------------------- cây item
 
@@ -1691,7 +1921,8 @@ class DigitizationAuditScreen(ScreenContent):
         seq = self._audit_seq
         if self._audit_worker is not None:
             self._audit_worker.cancel()
-        self._audit_worker = _AuditWorker(path, self._pool, parent=self)
+        self._audit_worker = _AuditWorker(path, self._pool, parent=self,
+                                          geometry_check=self.chk_geometry.isChecked())
         self._audit_worker.done.connect(
             lambda p, r, s=seq: self._on_audit_done(p, r, s))
         self._audit_worker.start()
@@ -1736,6 +1967,12 @@ class DigitizationAuditScreen(ScreenContent):
                   ("Scan màu", "DPI", "Độ nén", "Đã OCR", "Ký số",
                    "Đặt tên đúng"))
         self.card_sign.setVisible(not is_tiff)
+        # Thẻ hình học chỉ hiện khi cấu hình bật; lỗi đọc file thì ẩn.
+        self.card_geometry.setVisible(
+            self.chk_geometry.isChecked()
+            and result is not None and not result.error)
+        self.card_geometry.set_title(
+            translations.localize_text("Trang nghiêng"))
         for card, name in zip(self._check_cards, titles):
             card.set_title(translations.localize_text(name))
         if result is None:
@@ -1832,6 +2069,9 @@ class DigitizationAuditScreen(ScreenContent):
             self.card_name.set_status(
                 "warn", translations.localize_text("Sai"))
 
+        # Trang nghiêng / lật ngược — chỉ chạy khi cấu hình bật.
+        self._render_geometry_card(result, statuses, notes)
+
         # Một hàng mô tả dài: thông tin file + ghi chú + cảnh báo ⚠.
         # Trạng thái PDF/A là mô tả trung tính (thiếu PDF/A không phải lỗi —
         # chuẩn nhận cả PDF thường) → chữ xám như mô tả, KHÔNG ⚠ vàng.
@@ -1862,6 +2102,68 @@ class DigitizationAuditScreen(ScreenContent):
         self.lbl_audit_detail.setText(
             " · ".join(html_bits + warn_segs))
         self._set_verdict(statuses)
+
+    def _render_geometry_card(self, result, statuses: list, notes: list):
+        """Thẻ "Trang nghiêng" (tùy chọn): xanh = thẳng đúng hướng (≤ 0,5°);
+        vàng = lệch nhẹ; đỏ = nghiêng quá ngưỡng, lật ngược 180°, hoặc khổ
+        ngang chứa nội dung dọc (quét xoay 90°); xám = không đo được đáng
+        tin (trang trống / ít nội dung). Nội dung in ngang 90°/270° trên
+        giấy DỌC là hợp lệ — không trượt. Chỉ đỏ tính vào chip tổng kết;
+        vàng/xám chỉ tham khảo."""
+        skew = getattr(result, "skew_angle", None)
+        orientation_ok = getattr(result, "orientation_ok", None)
+        orientation_page = getattr(result, "orientation_page", 0) or 0
+        reason = getattr(result, "orientation_reason", "") or ""
+        skew_page = getattr(result, "skew_page", 0) or 0
+        deg = abs(skew) if skew is not None else None
+
+        # Ghi chú chi tiết cho hàng mô tả — thêm độc lập trạng thái thẻ.
+        if orientation_ok is False:
+            page_txt = f"Trang {orientation_page} " if orientation_page \
+                else "Trang "
+            if reason == "sideways":
+                notes.append(translations.localize_text(
+                    f"{page_txt}lưu khổ ngang nhưng nội dung phải xoay 90° "
+                    "mới đọc được — tài liệu dọc bị quét xoay, cần quét lại"
+                    if orientation_page else
+                    "Trang lưu khổ ngang nhưng nội dung phải xoay 90° mới "
+                    "đọc được — tài liệu dọc bị quét xoay, cần quét lại"))
+            else:
+                notes.append(translations.localize_text(
+                    f"{page_txt}bị lật ngược 180° — nội dung đọc ngược, "
+                    "cần quét lại"
+                    if orientation_page else
+                    "Trang bị lật ngược 180° — nội dung đọc ngược, cần "
+                    "quét lại"))
+        if deg is not None and deg > da.SKEW_PASS_MAX_DEG:
+            page_txt = f"Trang {skew_page} " if skew_page else "Trang "
+            if deg > da.SKEW_FAIL_DEG:
+                notes.append(translations.localize_text(
+                    f"{page_txt}nghiêng {deg:.1f}° — quá ngưỡng "
+                    f"{da.SKEW_FAIL_DEG:.0f}°, nên quét lại"))
+            else:
+                notes.append(translations.localize_text(
+                    f"{page_txt}nghiêng {deg:.1f}° (ngưỡng đạt ≤ "
+                    f"{da.SKEW_PASS_MAX_DEG:.1f}°) — cân nhắc quét lại"))
+
+        fail = (orientation_ok is False
+                or (deg is not None and deg > da.SKEW_FAIL_DEG))
+        if fail:
+            if orientation_ok is False:
+                value = (translations.localize_text("Xoay ngang")
+                         if reason == "sideways"
+                         else translations.localize_text("Lật ngược"))
+            else:
+                value = f"{deg:.1f}°"
+            self.card_geometry.set_status("fail", value)
+            statuses.append("fail")
+        elif deg is not None and deg > da.SKEW_PASS_MAX_DEG:
+            self.card_geometry.set_status("warn", f"{deg:.1f}°")
+        elif deg is not None or orientation_ok is not None:
+            self.card_geometry.set_status(
+                "pass", translations.localize_text("Thẳng"))
+        else:
+            self.card_geometry.set_status("na", "—")
 
     def _render_tiff(self, result):
         """Đổ kết quả thẩm định TIFF vào 6 thẻ + hàng mô tả."""
@@ -1940,6 +2242,9 @@ class DigitizationAuditScreen(ScreenContent):
         else:
             self.card_name.set_status(
                 "warn", translations.localize_text("Sai"))
+
+        # Trang nghiêng / lật ngược — chỉ chạy khi cấu hình bật.
+        self._render_geometry_card(result, statuses, notes)
 
         # Hàng mô tả dài + cảnh báo ⚠ (khổ nhỏ < 600 dpi, chuỗi trang,
         # tên lệch quy ước — chạy qua TiffAuditResult.warnings()).
@@ -2029,6 +2334,8 @@ class DigitizationAuditScreen(ScreenContent):
     def update_texts(self) -> None:
         """Dịch lại nhãn cột Loại sau khi đổi ngôn ngữ (nguồn giữ trong
         _ROLE_BADGE); card thẩm định vẽ lại từ kết quả gần nhất."""
+        self.chk_geometry.setText(translations.localize_text(
+            "Kiểm tra nghiêng / lật ngược"))
         def walk(item: QTreeWidgetItem):
             badge = item.data(0, _ROLE_BADGE)
             if badge:
@@ -2060,6 +2367,10 @@ class DigitizationAuditScreen(ScreenContent):
                 return
             with open(_SETTINGS_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            # Trạng thái check hình học phải set TRƯỚC _set_root — lượt
+            # rà đầu tiên (do khôi phục gốc) phải dùng đúng cấu hình này.
+            self.chk_geometry.setChecked(
+                bool(data.get("geometry_check", False)))
             root = str(data.get("root") or "").strip()
             if root and os.path.isdir(root):
                 self._set_root(Path(root))
@@ -2070,7 +2381,9 @@ class DigitizationAuditScreen(ScreenContent):
         try:
             os.makedirs(os.path.dirname(_SETTINGS_FILE), exist_ok=True)
             with open(_SETTINGS_FILE, "w", encoding="utf-8") as f:
-                json.dump({"root": str(self._root or "")},
+                json.dump({"root": str(self._root or ""),
+                           "geometry_check":
+                               self.chk_geometry.isChecked()},
                           f, ensure_ascii=False, indent=2)
         except Exception:
             pass

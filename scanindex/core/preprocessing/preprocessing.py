@@ -662,13 +662,17 @@ def _projection_profile_score(binary: np.ndarray, angle: float) -> float:
     return float(np.dot(diffs, diffs))
 
 
-def get_fine_deskew_angle(image: np.ndarray) -> float:
+def measure_skew_angle(image: np.ndarray) -> tuple:
     """Detect small-angle page skew via projection-profile variance (Postl / Leptonica-style).
 
     For each trial angle, score = Σ(row_sum[i+1] − row_sum[i])². Aligned text baselines
     create strong row-to-row contrast at the correct angle. Stamps, signatures, and
     diagonal handwriting contribute uniformly across rows and do not bias the peak,
     which fixes the Hough-median failure mode on pages with heavy non-text content.
+
+    Trả ``(góc, tin_cậy)``: ``góc = None`` khi đỉnh không vượt trội (trang
+    trống / ít nội dung — ``tin_cậy < _PROJ_CONFIDENCE_MIN``) hoặc góc nằm
+    ngoài dải quét; ``tin_cậy`` = tỉ lệ điểm đỉnh / điểm trung bình.
     """
     try:
         if len(image.shape) == 3:
@@ -702,14 +706,87 @@ def get_fine_deskew_angle(image: np.ndarray) -> float:
         mean_score = float(fine_scores.mean())
         confidence = best_score / mean_score if mean_score > 0 else 0.0
         if confidence < _PROJ_CONFIDENCE_MIN:
-            return 0.0
+            return None, confidence
 
         if abs(fine_best) > _PROJ_SWEEP_DEG:
-            return 0.0
+            return None, confidence
 
-        return fine_best
+        return fine_best, confidence
     except Exception:
-        return 0.0
+        return None, 0.0
+
+
+def get_fine_deskew_angle(image: np.ndarray) -> float:
+    """For each trial angle, score = Σ(row_sum[i+1] − row_sum[i])². Aligned text baselines
+    create strong row-to-row contrast at the correct angle. Stamps, signatures, and
+    diagonal handwriting contribute uniformly across rows and do not bias the peak,
+    which fixes the Hough-median failure mode on pages with heavy non-text content.
+
+    Wrapper tương thích giữ hành vi cũ: trả 0.0 cho cả "thẳng" lẫn "không
+    đo đáng tin" — cần phân biệt hai trường hợp thì dùng
+    ``measure_skew_angle`` (trả ``(góc|None, tin_cậy)``).
+    """
+    angle, _ = measure_skew_angle(image)
+    return 0.0 if angle is None else angle
+
+
+def measure_page_geometry(image: np.ndarray) -> dict:
+    """Đo hình học trang cho thẩm định: nghiêng nhỏ + lật ngược 180°.
+
+    Trả dict thuần (pickle được qua IPC):
+      ``skew_angle``: float | None — góc nghiêng đo được (độ, dải
+        ±_PROJ_SWEEP_DEG); None khi không đo đáng tin (trang trống, ít
+        nội dung).
+      ``skew_confidence``: float — độ tin cậy của phép đo nghiêng.
+      ``flipped``: True = nội dung bị lật ngược (chỉ xoay 180° mới dựng
+        đứng được); False = đúng chiều HOẶC nội dung in ngang 90°/270°
+        (chứng từ nằm ngang trên giấy dọc — hợp lệ, không phải lỗi);
+        None = không xác định (model thiếu, trang trống/ít nội dung).
+      ``rotate_angle``: int | None — góc classifier đề xuất (0/90/180/270).
+      ``sparse_or_ruled``: bool — trang ít nội dung hoặc giấy kẻ dòng
+        (tham khảo; chỉ trang THƯA mới chặn kết luận hướng).
+    """
+    small = _resize_for_orientation_analysis(image)
+    guard = _compute_orientation_guard_features(small)
+    out = {
+        "skew_angle": None,
+        "skew_confidence": 0.0,
+        "flipped": None,
+        "rotate_angle": None,
+        "sparse_or_ruled": bool(guard.get("is_sparse_or_ruled")),
+    }
+
+    angle, confidence = measure_skew_angle(small)
+    out["skew_angle"] = angle
+    out["skew_confidence"] = float(confidence)
+
+    # Chỉ bỏ qua kết luận hướng khi trang THƯA thật sự (giấy trống, vài
+    # vết bẩn) — classifier không có cơ sở. Trang giấy kẻ dòng/bảng biểu
+    # vẫn cho classifier quyết định: đường kẻ lật 180° trông giống nhau
+    # nhưng CHỮ trên trang thì không, và ngưỡng tin cậy (score ≥ 0.70,
+    # margin ≥ 0.35) là lớp chống nhiễu đủ mạnh.
+    if guard.get("is_sparse"):
+        return out
+
+    classifier_result = _predict_orientation_with_classifier(small)
+    if classifier_result is not None:
+        score = float(classifier_result["score"])
+        margin = float(classifier_result["margin"])
+        if (score >= _ORIENTATION_CLASSIFIER_MIN_SCORE
+                and margin >= _ORIENTATION_CLASSIFIER_MIN_MARGIN):
+            predicted_rotate = int(classifier_result["rotate_angle"])
+            out["rotate_angle"] = predicted_rotate
+            out["flipped"] = predicted_rotate == 180
+            return out
+
+    # Không chắc ở lượt quét đơn: chấm điểm cả 4 góc, lấy góc dựng đứng nhất.
+    verdict = _detect_orientation_by_classifier_upright_scoring(small)
+    scores = verdict.get("angle_scores") or {}
+    if scores and all(v is not None and v >= 0.0 for v in scores.values()):
+        best = int(verdict.get("best_angle", 0) or 0)
+        out["rotate_angle"] = best
+        out["flipped"] = best == 180
+    return out
 
 def rotate_image(image: np.ndarray, angle: float) -> np.ndarray:
     """Rotate image by angle (degrees)."""

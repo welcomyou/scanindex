@@ -29,6 +29,41 @@ def test_jpx_check_can_reenter_pdf_lock():
     assert result == [None]
 
 
+def test_cs_components_resolves_functional_colorspaces():
+    """Số kênh màu theo cs-name MuPDF: Indexed phải tra về bảng màu gốc
+    (file scan PDF24/Ghostscript ghi ảnh màu /Indexed /DeviceRGB nhưng
+    MuPDF đếm colorspace=1 — nguyên nhân tool kết luận nhầm 'không màu')."""
+    c = audit._cs_components
+    assert c("Indexed(255,DeviceRGB)", 1) == 3
+    assert c("Indexed(1,DeviceGray)", 1) == 1
+    assert c("Indexed(255,DeviceCMYK)", 1) == 4
+    # lồng ICCBased — dấu ngoặc lồng phải bỏ qua dấu phẩy bên trong
+    assert c("Indexed(255,ICCBased(RGB,foo,srgb))", 1) == 3
+    assert c("Indexed(255,ICCBased(Gray,foo))", 1) == 1
+    assert c("ICCBased(3,RGB)", 3) == 3
+    assert c("ICCBased(RGB,Artifex sRGB ICC Profile)", 3) == 3
+    assert c("ICCBased(Gray,Artifex sGray)", 1) == 1
+    assert c("DeviceRGB", 3) == 3
+    assert c("DeviceGray", 1) == 1
+    assert c("DeviceCMYK", 4) == 4
+    assert c("CalRGB", 0) == 3
+    assert c("CalGray", 0) == 1
+    assert c("Lab", 0) == 3
+    # không suy ra được → giữ fallback, không tự bịa số kênh
+    assert c("Separation(All)", 1) == 1
+    assert c("DeviceN(2,Cyan,Magenta)", 2) == 2
+    assert c("", 0) == 0
+    assert c("Indexed(255)", 1) == 1
+
+
+def test_indexed_palette_base_for_color_summary():
+    b = audit._indexed_palette_base
+    assert b("Indexed(255,DeviceRGB)") == "DeviceRGB"
+    assert b("Indexed(255,ICCBased(RGB,foo))") == "RGB"
+    assert b("DeviceRGB") == ""
+    assert b("") == ""
+
+
 def test_text_only_page_does_not_mask_scan_without_ocr(tmp_path):
     document = fitz.open()
     scanned = document.new_page()
@@ -76,6 +111,30 @@ def test_tiff_name_accepts_duplicate_storage_unit_suffix(tmp_path):
     path = folder / "H42-011-07-0123a-001.tif"
     _save_tiff(path)
     assert audit.audit_tiff(path).name_ok is True
+
+
+def test_pdf_name_accepts_duplicate_suffix_and_free_extra_info(tmp_path):
+    # CV 14748-CV/VPTW: đơn vị bảo quản số là 4 chữ số và ký tự số trùng
+    # nếu có (0123a); phần sau STT là siêu dữ liệu tùy ý (ký hiệu tên loại
+    # văn bản, số văn bản, năm, ghi chú…) — không bị ép khuôn.
+    folder = tmp_path / "A29.01-A29.01.011-07-0123a"
+    folder.mkdir()
+    path = folder / ("A29.01-A29.01.011-07-0123a-001"
+                     "-BCGD-0033-1998-GHICHU.pdf")
+    path.write_bytes(b"%PDF-")
+    assert audit._pdf_name_check(path) == (True, "")
+
+    no_letter_folder = tmp_path / "A29.01-A29.01.011-07-0123"
+    no_letter_folder.mkdir()
+    no_letter = no_letter_folder / "A29.01-A29.01.011-07-0123-001.pdf"
+    no_letter.write_bytes(b"%PDF-")
+    assert audit._pdf_name_check(no_letter) == (True, "")
+
+    two_letters = folder / "A29.01-A29.01.011-07-0123ab-001.pdf"
+    two_letters.write_bytes(b"%PDF-")
+    ok, note = audit._pdf_name_check(two_letters)
+    assert ok is False
+    assert "ký tự số trùng" in note
 
 
 def test_tiff_name_requires_padded_numbers(tmp_path):

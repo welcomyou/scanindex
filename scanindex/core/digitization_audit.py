@@ -2,13 +2,14 @@
 
 PDF (qua PyMuPDF): DPI ảnh (quy định ≥ 300, trượt khi dưới 297 — dung sai
 DPI_TOLERANCE; khổ ≤ ~70% A4 còn phải ≥ 600 dpi — chỉ
-cảnh báo), chế độ màu (chỉ cần CÓ ảnh màu — RGB/CMYK — là đạt; 100% ảnh
+cảnh báo), chế độ màu (chỉ cần CÓ ảnh màu — RGB/CMYK, kể cả bảng màu
+/Indexed tra ra RGB là đạt; 100% ảnh
 đen-trắng/xám mới trượt), độ nén (không nén hoặc lossless — JPEG/DCT,
 JBIG2, JPEG 2000 lossy 9/7 là trượt), lớp text OCR (trang scan phải có
 text, cảnh báo khi text gần như không có dấu tiếng Việt) và metadata
 PDF/A. Tên file kiểm tra quy ước hồ sơ ``<MãĐĐ>-<Phông>-<ML 2 số>-<HS
-4 số>-<STT 3 số>.pdf`` khớp thư mục cha (chỉ cảnh báo — xem
-``_pdf_name_check``).
+4 số và ký tự số trùng nếu có>-<STT 3 số>.pdf`` khớp thư mục cha (chỉ
+cảnh báo — xem ``_pdf_name_check``).
 
 TIFF (qua Pillow — ``audit_tiff``): bản bảo hiểm lưu trữ 1 tệp = 1 trang,
 không nén (nén lossless chỉ cảnh báo, lossy trượt), DPI/màu như PDF và
@@ -65,6 +66,18 @@ POLICY_V1 = "dpi_first_ocr_any_first5_v1"
 DEFAULT_AUDIT_POLICY = POLICY_LEGACY
 OCR_SCOPE_PAGES = 5
 
+# --- Kiểm tra hình học trang (tùy chọn — bật qua cấu hình màn rà soát) ---
+# Nghiêng ≤ 0.5° là "thẳng" (trùng ngưỡng deskew của pipeline OCR); trên
+# 2° trượt đỏ + gắn dấu ❗ trên cây (người dùng chốt: 3° là quá nghiêng);
+# giữa hai ngưỡng chỉ cảnh báo vàng. Lật ngược 180° luôn trượt (nội dung
+# đọc ngược); nội dung in ngang 90°/270° trên giấy dọc là hợp lệ (chứng
+# từ nằm ngang), không phải lỗi. Giấy dọc lật 180° và giấy ngang lật
+# 180° đều biểu hiện giống nhau ở tầng ảnh — xoay 180° mới dựng đứng nội
+# dung — nên một ngưỡng chung là đủ.
+SKEW_PASS_MAX_DEG = 0.5
+SKEW_FAIL_DEG = 2.0
+GEOMETRY_ANALYSIS_DPI = 150   # dpi render trang PDF để đo (TIFF decode gốc)
+
 # Filter stream mất dữ liệu — xuất hiện ở bất kỳ ảnh resource nào của trang
 # thì trang đó phải rơi về đường decode (xrefs=True) để kết luận theo đúng
 # placement, tránh oan/miss ảnh không được vẽ.
@@ -81,6 +94,82 @@ _VN_DIACRITIC_RE = re.compile(
     r"úùủũụứừửữựýỳỷỹỵĐĂÂÊÔƠƯ]", re.IGNORECASE)
 
 FITZ_LOCK = threading.RLock()  # _compression_note may re-enter during audit_pdf
+
+
+# --- Phân giải colorspace chức năng (Indexed/ICCBased) --------------------- #
+# Ảnh Indexed (bảng màu) PDF chỉ lưu 1 mẫu/pixel nên MuPDF báo
+# ``colorspace=1``, dù bảng màu tra ra RGB — file scan từ PDF24/
+# Ghostscript hay ghi ảnh màu dạng /Indexed /DeviceRGB. Đếm kênh theo
+# cs-name (trả về số kênh của bảng màu gốc) để không oan ảnh màu thành
+# thang xám.
+
+_NCOMP_BY_CS = {
+    "devicegray": 1, "calgray": 1, "gray": 1, "g": 1,
+    "devicergb": 3, "calrgb": 3, "rgb": 3, "lab": 3,
+    "devicecmyk": 4, "cmyk": 4,
+}
+
+
+def _split_cs_function(name: str):
+    """'Indexed(255,DeviceRGB)' → ('Indexed', '255,DeviceRGB');
+    tên thường ('DeviceRGB') hoặc rỗng → None."""
+    i = name.find("(")
+    if i <= 0 or not name.endswith(")"):
+        return None
+    return name[:i].strip(), name[i + 1:-1]
+
+
+def _split_cs_args(args: str) -> list[str]:
+    """Tách đối số ở tầng ngoặc ngoài (bỏ qua dấu phẩy trong ngoặc lồng)."""
+    parts: list[str] = []
+    depth = start = 0
+    for i, ch in enumerate(args):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(args[start:i])
+            start = i + 1
+    parts.append(args[start:])
+    return parts
+
+
+def _cs_components(cs_name: str, fallback: int = 0) -> int:
+    """Số kênh màu thực theo ``cs-name`` của MuPDF, phân giải cả hàm lồng
+    ``Indexed(…,ICCBased(…))``; không suy ra được → ``fallback``."""
+    name = (cs_name or "").strip()
+    fn = _split_cs_function(name)
+    if fn is None:
+        return _NCOMP_BY_CS.get(name.lower(), fallback)
+    head, args = fn
+    hl = head.lower()
+    parts = _split_cs_args(args)
+    if hl == "indexed" and len(parts) >= 2:
+        # Indexed(<giới hạn bảng màu>,<base>) — base quyết định số kênh.
+        return _cs_components(parts[1].strip(), fallback)
+    if hl == "iccbased" and parts:
+        first = parts[0].strip()
+        if first.isdigit():
+            return int(first)
+        return _NCOMP_BY_CS.get(first.lower(), fallback)
+    return _NCOMP_BY_CS.get(hl, fallback)
+
+
+def _indexed_palette_base(cs_name: str) -> str:
+    """Tên base colorspace của ảnh Indexed ('DeviceRGB'…), '' nếu không
+    phải — dùng cho dòng mô tả chế độ màu."""
+    fn = _split_cs_function((cs_name or "").strip())
+    if fn is None or fn[0].lower() != "indexed":
+        return ""
+    parts = _split_cs_args(fn[1])
+    base = parts[1].strip() if len(parts) >= 2 else ""
+    fn2 = _split_cs_function(base)
+    if fn2 and fn2[0].lower() == "iccbased":
+        inner = _split_cs_args(fn2[1])
+        if inner and inner[0].strip():
+            return inner[0].strip()
+    return base
 
 
 # --------------------------------------------------------------------------- #
@@ -107,9 +196,13 @@ class ImageInfo:
 
     @property
     def color_mode(self) -> str:
-        if self.ncomp >= 3:
+        # Ảnh Indexed (bảng màu) MuPDF báo colorspace=1 — phân giải cs-name
+        # tra số kênh bảng màu gốc (DeviceRGB → 3…) rồi lấy max với số
+        # kênh MuPDF đếm (không bao giờ giảm kết luận màu).
+        n = max(_cs_components(self.cs_name, self.ncomp), self.ncomp)
+        if n >= 3:
             return "colour"
-        if self.ncomp == 1:
+        if n == 1:
             return "grey"
         return "other"
 
@@ -155,6 +248,24 @@ class PdfAuditResult:
     fast_filters: list[str] = field(default_factory=list)  # filter an toàn
     # thu thập từ fast-path resource (đều không mất dữ liệu); _conclude
     # gộp vào result.filters.
+    # Hình học trang (check tùy chọn — mặc định tắt nên giữ giá trị "không đo").
+    skew_angle: float | None = None  # |góc nghiêng| lớn nhất các trang đo được
+    skew_page: int = 0               # trang có |góc| lớn nhất (0 = không có)
+    orientation_page: int = 0        # trang lỗi hướng đầu tiên (0 = không có)
+    orientation_reason: str = ""     # "flipped" | "sideways" | "" (đạt/không đo)
+    geometry_pages_total: int = 0    # số trang đã đo hình học
+    geometry_pages_unknown: int = 0  # số trang không xác định được hướng
+
+    @property
+    def orientation_ok(self) -> bool | None:
+        """False = có trang lỗi hướng (lật 180° / quét xoay); True = đã đo
+        và không thấy lỗi; None = không đo được trang nào đáng tin (hoặc
+        check chưa bật)."""
+        if self.orientation_page:
+            return False
+        if self.geometry_pages_total - self.geometry_pages_unknown > 0:
+            return True
+        return None
 
     def dpi_scope_images(self) -> list[ImageInfo]:
         """Tập ảnh dùng cho kết luận DPI theo policy hiện hành."""
@@ -167,12 +278,22 @@ class PdfAuditResult:
     def color_summary(self) -> str:
         """Mô tả chế độ màu thực tế, ví dụ 'Màu RGB 8 bit (24 bit)'."""
         if not self.images:
-            return "Không có ảnh scan"
+            return "Không có ảnh scan (PDF điện tử)"
         if self.color_mode_file == "mixed":
             return "Trộn lẫn màu và thang xám"
         bpcs = sorted({im.bpc for im in self.images})
         bpc_txt = "/".join(str(b) for b in bpcs) + " bit"
         if self.color_mode_file == "colour":
+            palette = next((b for b in (_indexed_palette_base(im.cs_name)
+                                        for im in self.images) if b), "")
+            if palette:
+                fn = _split_cs_function(palette)
+                if fn and fn[0].lower() == "iccbased":
+                    inner = _split_cs_args(fn[1])
+                    palette = ("ICC " + inner[0].strip()) if inner and \
+                        inner[0].strip() else "ICC"
+                palette = palette.replace("Device", "")
+                return f"Màu {bpc_txt} (bảng màu {palette})"
             depth = " (24 bit)" if bpcs == [8] else ""
             return f"Màu {bpc_txt}{depth}"
         if self.color_mode_file == "grey":
@@ -224,6 +345,10 @@ class PdfAuditResult:
         nhận cả PDF thường), UI tự hiển thị qua ``self.pdfa``.
         """
         out: list[str] = []
+        if not self.images:
+            out.append("Không có ảnh scan — tệp là PDF điện tử (nội dung "
+                       "text/vẽ vector), không xác định được chế độ màu "
+                       "và DPI.")
         if self.letters >= 200 and self.vn_letters < 5:
             out.append("Text hầu như không có dấu tiếng Việt — "
                        "khả năng OCR chạy sai ngôn ngữ.")
@@ -236,7 +361,12 @@ class PdfAuditResult:
     def hard_fail(self) -> bool:
         """Trượt tiêu chí nặng mức quét nhanh (màu/DPI) — dùng gắn dấu ❗
         trên cây; OCR chốt ở bản thẩm định đầy đủ khi bấm chọn file."""
-        return self.color_ok is False or self.dpi_ok is False
+        base = self.color_ok is False or self.dpi_ok is False
+        return base or self.orientation_ok is False or self.skew_fail()
+
+    def skew_fail(self) -> bool:
+        """Trượt đỏ vì trang nghiêng quá ngưỡng (chỉ khi check đã bật)."""
+        return self.skew_angle is not None and self.skew_angle > SKEW_FAIL_DEG
 
 
 # --------------------------------------------------------------------------- #
@@ -361,14 +491,20 @@ def _page_has_inline_images(page) -> bool:
     return _INLINE_IMAGE_RE.search(content) is not None
 
 
+# Đơn vị bảo quản số theo CV 14748-CV/VPTW: 4 chữ số và ký tự số trùng
+# nếu có (vd. 0123a) — thống nhất với regex TIFF ở dưới.
+_STORAGE_UNIT_CODE_RE = re.compile(r"[0-9]{4}[A-Za-z]?")
+
+
 def _pdf_name_check(path: str | os.PathLike) -> tuple[bool | None, str]:
     """Kiểm tra quy ước tên hồ sơ của một file PDF (chỉ CẢNH BÁO, không
     vào tiêu chí nặng).
 
     Tên file ≥ 5 đoạn ``<MãĐĐ>-<Phông>-<MụcLục>-<Hồ sơ>-<STT>[-gợi nhớ].
     pdf`` — mã định danh/phông tùy ý (chỉ cấm dấu "-"), mục lục 2 chữ số,
-    hồ sơ 4 chữ số, số thứ tự 3 chữ số; phần sau STT giữ nguyên như
-    ``PdfName.extra``. 4 mã đầu phải trùng khớp tên thư mục hồ sơ chứa nó.
+    hồ sơ 4 chữ số và ký tự số trùng nếu có (CV 14748-CV/VPTW, vd 0123a),
+    số thứ tự 3 chữ số; phần sau STT giữ nguyên như ``PdfName.extra``.
+    4 mã đầu phải trùng khớp tên thư mục hồ sơ chứa nó.
     """
     p = Path(path)
     parsed = rt.parse_pdf_name(p.name)
@@ -378,8 +514,9 @@ def _pdf_name_check(path: str | os.PathLike) -> tuple[bool | None, str]:
     bad: list[str] = []
     if not (parsed.muc_luc.isdigit() and len(parsed.muc_luc) == 2):
         bad.append("mục lục phải là đúng 2 chữ số")
-    if not (parsed.ho_so.isdigit() and len(parsed.ho_so) == 4):
-        bad.append("hồ sơ phải là đúng 4 chữ số")
+    if not _STORAGE_UNIT_CODE_RE.fullmatch(parsed.ho_so):
+        bad.append("hồ sơ phải là 4 chữ số và ký tự số trùng nếu có "
+                   "(vd 0123a)")
     if not (parsed.stt.isdigit() and len(parsed.stt) == 3):
         bad.append("số thứ tự phải là đúng 3 chữ số")
     parent = rt.parse_dossier_folder_name(p.parent.name)
@@ -395,12 +532,91 @@ def _pdf_name_check(path: str | os.PathLike) -> tuple[bool | None, str]:
 
 
 # --------------------------------------------------------------------------- #
+# Kiểm tra hình học trang (nghiêng / lật ngược) — tùy chọn
+# --------------------------------------------------------------------------- #
+
+def _measure_bgr_geometry(arr_bgr) -> dict:
+    """Đo skew + hướng nội dung trên mảng BGR. Nạp preprocessing lười để
+    worker audit không mất chi phí import numpy/cv2/onnx khi cấu hình tắt."""
+    from scanindex.core.preprocessing.preprocessing import measure_page_geometry
+    return measure_page_geometry(arr_bgr)
+
+
+def _orientation_defect(geo: dict, page_is_landscape: bool) -> bool | None:
+    """Kết luận hướng trang theo khổ lưu + góc xoay nội dung.
+
+    - Lật 180° (mọi khổ): LỖI — nội dung đọc ngược.
+    - Nội dung phải xoay 90°/270° mới dựng đứng:
+        + trang lưu KHỔ NGANG → LỖI — tài liệu dọc bị quét xoay (file
+          ngang chứa chữ dọc, như chứng từ dọc quét đặt ngang);
+        + trang lưu KHỔ DỌC → ĐẠT — chứng từ in ngang sẵn trên giấy dọc
+          (quy định cho phép, không phải lỗi quét).
+    - None = không xác định (trang thưa, model thiếu).
+    """
+    if geo.get("flipped"):
+        return True
+    if geo.get("flipped") is None:
+        return None
+    if geo.get("rotate_angle") in (90, 270) and page_is_landscape:
+        return True
+    return False
+
+
+def _apply_tiff_geometry(result: "TiffAuditResult", im) -> None:
+    """Đo nghiêng + hướng nội dung frame TIFF hiện hành (``im`` đã seek).
+
+    Lỗi decode pixel không đụng tới các tiêu chí khác — giữ mặc định
+    None/False ("không xác định", không trượt)."""
+    import numpy as np
+    try:
+        frame = im.convert("RGB")
+    except Exception:
+        return
+    arr = np.asarray(frame)[:, :, ::-1]           # RGB → BGR
+    geo = _measure_bgr_geometry(arr)
+    result.skew_angle = geo.get("skew_angle")
+    defect = _orientation_defect(geo, result.width_px > result.height_px)
+    result.orientation_ok = None if defect is None else (not defect)
+    result.orientation_reason = ("flipped" if geo.get("flipped")
+                                 else "sideways" if defect else "")
+
+
+def _apply_pdf_page_geometry(result: "PdfAuditResult", page,
+                             page_no: int) -> None:
+    """Render trang ở dpi phân tích rồi đo nghiêng + hướng nội dung.
+    Caller phải đang giữ ``FITZ_LOCK``. Ghi lại trang tệ nhất để hiển thị."""
+    import numpy as np
+    try:
+        pix = page.get_pixmap(dpi=GEOMETRY_ANALYSIS_DPI,
+                              colorspace=fitz.csRGB, alpha=False)
+    except Exception:
+        result.geometry_pages_unknown += 1
+        return
+    arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
+        pix.height, pix.width, pix.n)[:, :, ::-1]  # RGB → BGR
+    geo = _measure_bgr_geometry(arr)
+    result.geometry_pages_total += 1
+    defect = _orientation_defect(geo, page.rect.width > page.rect.height)
+    if defect:
+        result.orientation_page = result.orientation_page or page_no
+        result.orientation_reason = result.orientation_reason or (
+            "flipped" if geo.get("flipped") else "sideways")
+    elif defect is None:
+        result.geometry_pages_unknown += 1
+    angle = geo.get("skew_angle")
+    if angle is not None and abs(angle) > abs(result.skew_angle or 0.0):
+        result.skew_angle = abs(angle)
+        result.skew_page = page_no
+
+
+# --------------------------------------------------------------------------- #
 # Thẩm định 1 file
 # --------------------------------------------------------------------------- #
 
 def audit_pdf(path: str | os.PathLike, *, quick: bool = False,
               policy: str = DEFAULT_AUDIT_POLICY,
-              progress_cb=None, cancel_cb=None) -> PdfAuditResult:
+              progress_cb=None, cancel_cb=None,
+              geometry_check: bool = False) -> PdfAuditResult:
     """Thẩm định một file PDF theo chuẩn số hóa. Không ghi/sửa file.
 
     ``quick=True``: chỉ lấy những gì cần để gắn dấu ❗ trên cây (trang,
@@ -412,6 +628,10 @@ def audit_pdf(path: str | os.PathLike, *, quick: bool = False,
     có text trong tối đa ``OCR_SCOPE_PAGES`` trang đầu (màu/nén luôn toàn
     tài liệu). Đổi policy là đổi phạm vi kết luận, không phải tối ưu tương
     đương.
+
+    ``geometry_check``: đo thêm nghiêng + lật ngược từng trang (render
+    trang ở dpi phân tích) — tốn thêm ~0,1–0,3 s/trang, chỉ bật khi cấu
+    hình người dùng yêu cầu.
     """
     v1 = policy == POLICY_V1
     result = PdfAuditResult(path=str(path), quick=quick, policy=policy)
@@ -500,6 +720,8 @@ def audit_pdf(path: str | os.PathLike, *, quick: bool = False,
                 page_entries = [_image_entry(i + 1, im, doc, quick=quick)
                                 for im in infos]
                 result.images.extend(page_entries)
+                if geometry_check:
+                    _apply_pdf_page_geometry(result, page, i + 1)
                 if page_entries and not result.small_page_note \
                         and (not v1 or i == 0):
                     # Quy định 600 dpi cho khổ nhỏ: cả hai cạnh trang ≤
@@ -832,6 +1054,10 @@ class TiffAuditResult:
     color_ok: bool | None = None
     dpi_ok: bool | None = None
     single_page_ok: bool | None = None
+    # Hình học trang (check tùy chọn — mặc định tắt nên giữ "không đo").
+    skew_angle: float | None = None  # |góc nghiêng| đo được; None = không đáng tin
+    orientation_ok: bool | None = None  # False = lỗi hướng (lật 180°/quét xoay)
+    orientation_reason: str = ""     # "flipped" | "sideways" | "" (đạt/không đo)
     name_ok: bool | None = None
     name_note: str = ""
     sequence_warning: str = ""        # trang thiếu/trùng trong thư mục
@@ -844,10 +1070,15 @@ class TiffAuditResult:
         return min(self.dpi_x, self.dpi_y)
 
     def hard_fail(self) -> bool:
-        """Trượt tiêu chí nặng: màu, DPI, 1 trang/tệp, nén lossy."""
+        """Trượt tiêu chí nặng: màu, DPI, 1 trang/tệp, nén lossy, và khi
+        check hình học bật — lỗi hướng (lật 180°/quét xoay) hoặc nghiêng
+        quá ngưỡng."""
         return (self.color_ok is False or self.dpi_ok is False
                 or self.single_page_ok is False
-                or self.compression_status == "lossy")
+                or self.compression_status == "lossy"
+                or self.orientation_ok is False
+                or (self.skew_angle is not None
+                    and self.skew_angle > SKEW_FAIL_DEG))
 
     def color_summary(self) -> str:
         if self.photometric == "RGB":
@@ -936,11 +1167,16 @@ def _tiff_name_check(path: Path, sibling_cache: dict | None = None
 
 def audit_tiff(path: str | os.PathLike, *, quick: bool = False,
                progress_cb=None, cancel_cb=None,
-               sibling_cache: dict | None = None) -> TiffAuditResult:
+               sibling_cache: dict | None = None,
+               geometry_check: bool = False) -> TiffAuditResult:
     """Thẩm định một tệp TIFF trang quét. Chỉ đọc header qua Pillow nên
     rẻ — mọi lượt quét cùng độ sâu; ``quick`` giữ để tương thích chữ ký
     ``audit_file``. Không ghi/sửa file. ``sibling_cache`` dùng chung cho cả
     lượt quét cây để tránh liệt kê lại thư mục theo từng tệp.
+
+    ``geometry_check``: đo thêm nghiêng + lật ngược trang (decode pixel +
+    projection-profile + classifier ONNX) — tốn thêm ~0,2–0,5 s/tệp, chỉ
+    bật khi cấu hình người dùng yêu cầu.
 
     Tiêu chí nặng: DPI ≥ 300 (trượt khi dưới 297 — dung sai máy quét), màu
     (RGB ≥ 3 kênh, 8 bit/kênh — xám/1-bit
@@ -1035,6 +1271,8 @@ def audit_tiff(path: str | os.PathLike, *, quick: bool = False,
                     result.ncomp >= 3
                     and photo in (2, 5, 6)       # RGB / CMYK / YCbCr
                     and all(b == 8 for b in bpc_list))
+            if geometry_check:
+                _apply_tiff_geometry(result, im)
     except Exception as exc:
         result.error = f"Không đọc được TIFF: {exc}"
         return result
@@ -1046,18 +1284,22 @@ def audit_tiff(path: str | os.PathLike, *, quick: bool = False,
 def audit_file(path: str | os.PathLike, *, quick: bool = False,
                policy: str = DEFAULT_AUDIT_POLICY,
                progress_cb=None, cancel_cb=None,
-               sibling_cache: dict | None = None):
+               sibling_cache: dict | None = None,
+               geometry_check: bool = False):
     """Thẩm định 1 file theo đuôi: ``.pdf`` → ``audit_pdf``, ``.tif``/
     ``.tiff`` → ``audit_tiff`` (hai đuôi cùng định dạng, nhận ngang hàng).
     Đuôi khác raise ValueError (UI không đưa vào cây). ``policy`` chỉ áp
-    dụng cho PDF (TIFF luôn đủ độ sâu vì đọc header rẻ)."""
+    dụng cho PDF (TIFF luôn đủ độ sâu vì đọc header rẻ). ``geometry_check``
+    bật đo nghiêng + lật ngược cho cả hai định dạng."""
     suffix = Path(path).suffix.lower()
     if suffix == ".pdf":
         return audit_pdf(path, quick=quick, policy=policy,
-                         progress_cb=progress_cb, cancel_cb=cancel_cb)
+                         progress_cb=progress_cb, cancel_cb=cancel_cb,
+                         geometry_check=geometry_check)
     if suffix in (".tif", ".tiff"):
         return audit_tiff(path, progress_cb=progress_cb,
-                          cancel_cb=cancel_cb, sibling_cache=sibling_cache)
+                          cancel_cb=cancel_cb, sibling_cache=sibling_cache,
+                          geometry_check=geometry_check)
     raise ValueError(
         f"Không thẩm định được định dạng \"{suffix or '(không có)'}\": {path}")
 

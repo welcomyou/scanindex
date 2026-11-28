@@ -63,22 +63,27 @@ def audit_chunk_task(args: tuple) -> list:
 
     ``sibling_cache`` nội bộ chunk giúp các TIFF cùng thư mục (thường rơi
     vào cùng chunk vì danh sách đã sort) không phải liệt kê lại thư mục.
-    """
-    paths, quick, policy = args
+    ``args`` là tuple ``(paths, quick, policy[, geometry_check])`` — phần
+    tử thứ 4 tùy chọn để tương thích caller cũ (không đo hình học)."""
+    paths, quick, policy = args[:3]
+    geometry = bool(args[3]) if len(args) > 3 else False
     from scanindex.core import digitization_audit as da
 
     sibling_cache: dict = {}
     return [da.audit_file(p, quick=quick, policy=policy,
-                          sibling_cache=sibling_cache)
+                          sibling_cache=sibling_cache,
+                          geometry_check=geometry)
             for p in paths]
 
 
 def audit_one_task(args: tuple):
     """Worker top-level: thẩm định một file (đường bấm chọn)."""
-    path, quick, policy = args
+    path, quick, policy = args[:3]
+    geometry = bool(args[3]) if len(args) > 3 else False
     from scanindex.core import digitization_audit as da
 
-    return da.audit_file(path, quick=quick, policy=policy)
+    return da.audit_file(path, quick=quick, policy=policy,
+                         geometry_check=geometry)
 
 
 @dataclass
@@ -173,22 +178,25 @@ class AuditPool:
     # ------------------------------------------------------------ submit
 
     def map_chunks(self, paths: list[str], *, quick: bool, policy: str,
-                   chunk: int = DEFAULT_CHUNK) -> list[Future]:
+                   chunk: int = DEFAULT_CHUNK,
+                   geometry: bool = False) -> list[Future]:
         """Submit các chunk file; trả list Future theo thứ tự chunk.
 
         Caller tự ``result()`` từng Future và tự hủy các Future chưa chạy
         khi cần dừng (``Future.cancel`` chỉ tác dụng trên hàng chờ — job
         đang chạy sẽ chạy nốt, độ dài một chunk bị chặn bởi ``chunk``).
-        """
+        ``geometry`` bật đo nghiêng/lật ngược trong worker."""
         executor = self._executor
         if executor is None:
             raise RuntimeError("pool chưa khởi động")
         chunks = [paths[i:i + chunk] for i in range(0, len(paths), chunk)]
-        return [executor.submit(audit_chunk_task, (c, quick, policy))
+        return [executor.submit(audit_chunk_task, (c, quick, policy, geometry))
                 for c in chunks]
 
-    def submit_one(self, path: str, *, quick: bool, policy: str) -> Future:
+    def submit_one(self, path: str, *, quick: bool, policy: str,
+                   geometry: bool = False) -> Future:
         executor = self._executor
         if executor is None:
             raise RuntimeError("pool chưa khởi động")
-        return executor.submit(audit_one_task, (path, quick, policy))
+        return executor.submit(audit_one_task,
+                               (path, quick, policy, geometry))
