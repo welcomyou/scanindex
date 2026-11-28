@@ -10,8 +10,12 @@ COLOR_* tokens at module load time and embed them in local QSS strings.
 """
 
 import configparser
+import os
 
-from scanindex.infra.paths import get_resource_path as _get_resource_path
+from scanindex.infra.paths import (
+    get_base_dir as _get_base_dir,
+    get_resource_path as _get_resource_path,
+)
 
 
 # ===== TYPOGRAPHY (theme-independent) =====
@@ -38,6 +42,86 @@ LOG_SUCCESS = "success"
 # Resolved via the central get_resource_path so frozen-exe and source-tree
 # layouts both work. Qt QSS expects forward slashes inside url(...).
 CHEVRON_DOWN_URL = _get_resource_path("assets/chevron_down.png").replace("\\", "/")
+
+
+# ===== CHECK INDICATOR GLYPHS (dấu ✓ / ✗ cho ô check) =====
+# QSS thuần không vẽ được glyph: nếu chỉ đổi ``background`` của
+# ``::indicator:checked`` thì ô check thành MỘT KHỐI MÀU đặc, rất khó nhìn.
+# Giải pháp (như chevron của QComboBox): vẽ glyph PNG bằng QPainter lúc
+# runtime rồi gán vào ``image: url(...)``. Ảnh 64x64 để sắc nét khi Qt co
+# về 14-16px và khi phóng theo devicePixelRatio trên màn hình scaling cao.
+# QImage vẽ được cả khi chưa có QApplication; mọi lỗi (đĩa chỉ đọc, thiếu
+# Qt...) trả "" và QSS sẽ bỏ qua ``image`` — chỉ còn đổ màu như bản cũ.
+_glyph_cache: dict[str, str] = {}
+
+
+def indicator_png(kind: str, color: str) -> str:
+    """Vẽ glyph ``check`` / ``cross`` / ``dash`` màu ``color`` ra PNG trong
+    ``temp/ui_indicators``, trả về đường dẫn URL cho QSS ("" nếu lỗi)."""
+    cache_key = f"{kind}_{color}"
+    if cache_key in _glyph_cache:
+        return _glyph_cache[cache_key]
+
+    url = ""
+    try:
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QColor, QImage, QPainter, QPen
+
+        out_dir = os.path.join(_get_base_dir(), "temp", "ui_indicators")
+        os.makedirs(out_dir, exist_ok=True)
+        out = os.path.join(out_dir, f"{kind}_{color.lstrip('#')}.png")
+
+        size = 64
+        img = QImage(size, size, QImage.Format.Format_ARGB32)
+        img.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(img)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor(color), size * 0.15)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        if kind == "check":
+            painter.drawLine(16, 34, 28, 46)
+            painter.drawLine(28, 46, 48, 20)
+        elif kind == "cross":
+            painter.drawLine(20, 20, 44, 44)
+            painter.drawLine(44, 20, 20, 44)
+        elif kind == "dash":
+            painter.drawLine(18, 32, 46, 32)
+        painter.end()
+        img.save(out, "PNG")
+        url = out.replace("\\", "/")
+    except Exception:
+        url = ""
+    _glyph_cache[cache_key] = url
+    return url
+
+
+def _image_qss_line(kind: str, color: str, indent: str = "    ") -> str:
+    """Dòng QSS ``image: url(...)`` cho glyph; trả "" nếu PNG lỗi."""
+    url = indicator_png(kind, color)
+    return f'{indent}image: url({url});' if url else ""
+
+
+def checkbox_indicator_qss(size: int = 16) -> str:
+    """QSS ``::indicator`` hoàn chỉnh cho ô check (checkbox / item-view).
+
+    Dùng khi một widget setStyleSheet riêng mà vẫn muốn ô check dấu
+    ✓ (đã chọn) / ✗ (chưa chọn) như theme toàn cục — ví dụ thẻ tài liệu
+    trong Repository hay bảng kết quả Secret Scan. Gọi từ module có
+    COLOR_* của theme đang chạy."""
+    p = _PALETTE
+    check = _image_qss_line("check", "#ffffff")
+    cross = _image_qss_line("cross", p["indicator_off_glyph"])
+    dash = _image_qss_line("dash", "#ffffff")
+    return (
+        f"QCheckBox::indicator {{ width: {size}px; height: {size}px; }}"
+        f"QCheckBox::indicator:checked {{ background: {p['accent']};"
+        f" border-color: {p['accent']};{check} }}"
+        f"QCheckBox::indicator:unchecked {{{cross} }}"
+        f"QCheckBox::indicator:indeterminate {{ background: {p['accent']};"
+        f" border-color: {p['accent']};{dash} }}"
+    )
 
 
 # ===== PALETTES =====
@@ -67,6 +151,12 @@ _PALETTE_DARK = {
     "border":         "#4a4a4a",
     "border_default": "#555555",
     "sash":           "#2b2b2b",
+
+    # Màu glyph ✗ cho ô check CHƯA chọn và glyph khi disabled — phải đủ
+    # tương phản trên nền ô (input) để dấu X/✓ luôn đọc được (xem
+    # indicator_png / khối QSS "Checkbox & item-view check indicators").
+    "indicator_off_glyph":      "#b6b6b6",
+    "indicator_disabled_glyph": "#8f8f8f",
 
     "on_accent":      "#ffffff",
 
@@ -112,6 +202,10 @@ _PALETTE_LIGHT = {
     "border":         "#e0e0e0",
     "border_default": "#cccccc",
     "sash":           "#f5f5f5",
+
+    # Tương tự palette dark nhưng tối hơn để nổi trên nền ô trắng.
+    "indicator_off_glyph":      "#767676",
+    "indicator_disabled_glyph": "#b5b5b5",
 
     "on_accent":      "#ffffff",
 
@@ -229,6 +323,34 @@ QComboBox::down-arrow:on {{
 
 def _build_stylesheet(p: dict) -> str:
     """Build the full QSS string for the given palette."""
+    # Ô check cần dấu ✓/✗/– rõ ràng thay vì chỉ tô màu đặc — selector nhóm
+    # áp cho cả indicator của item trong cây/danh sách/bảng. Lưu ý QSS/CSS:
+    # pseudo-state chỉ gắn vào selector cuối của nhóm (`A, B:hover` chỉ là
+    # hover của B) nên mỗi trạng thái phải dựng lại cả nhóm selector.
+    ind_sels = [
+        "QCheckBox::indicator",
+        "QTreeView::indicator",
+        "QTreeWidget::indicator",
+        "QListView::indicator",
+        "QListWidget::indicator",
+        "QTableView::indicator",
+        "QTableWidget::indicator",
+    ]
+
+    def ind(state: str = "") -> str:
+        sfx = f":{state}" if state else ""
+        return ", ".join(s + sfx for s in ind_sels)
+
+    img_cross_off = _image_qss_line(
+        "cross", p["indicator_off_glyph"], indent="        ")
+    img_check_white = _image_qss_line("check", "#ffffff", indent="        ")
+    img_dash_white = _image_qss_line("dash", "#ffffff", indent="        ")
+    img_cross_dis = _image_qss_line(
+        "cross", p["indicator_disabled_glyph"], indent="        ")
+    img_check_dis = _image_qss_line(
+        "check", p["indicator_disabled_glyph"], indent="        ")
+    img_dash_dis = _image_qss_line(
+        "dash", p["indicator_disabled_glyph"], indent="        ")
     return f"""
 /* ---- Base ---- */
 QMainWindow, QWidget {{
@@ -442,25 +564,52 @@ QComboBox QAbstractItemView {{
     outline: none;
 }}
 
-/* ---- Checkbox (compact) ---- */
+/* ---- Checkbox & item-view check indicators ---- */
+/* Ô check hiển thị dấu ✓ (đã chọn) / ✗ (chưa chọn) / – (một phần,
+   tri-state) thay vì chỉ đổ đầy màu — glyph là PNG vẽ runtime qua
+   indicator_png(); nếu PNG lỗi thì còn nền màu như bản cũ. 16px cho
+   dễ nhìn. Widget nào setStyleSheet riêng chỉ đặt width/height vẫn
+   kế thừa ảnh glyph từ rule này. */
 QCheckBox {{
     color: {p["text"]};
-    spacing: 4px;
+    spacing: 6px;
     font-size: 12px;
 }}
-QCheckBox::indicator {{
-    width: 14px;
-    height: 14px;
+{ind()} {{
+    width: 16px;
+    height: 16px;
     border-radius: 3px;
     border: 1px solid {p["border_default"]};
     background: {p["input"]};
 }}
-QCheckBox::indicator:checked {{
+{ind("unchecked")} {{
+{img_cross_off}
+}}
+{ind("checked")} {{
     background: {p["accent"]};
     border-color: {p["accent"]};
+{img_check_white}
 }}
-QCheckBox::indicator:hover {{
+{ind("indeterminate")} {{
+    background: {p["accent"]};
     border-color: {p["accent"]};
+{img_dash_white}
+}}
+{ind("hover")} {{
+    border-color: {p["accent"]};
+}}
+{ind("disabled")} {{
+    border-color: {p["border"]};
+    background: {p["elevated"]};
+}}
+{ind("disabled:unchecked")} {{
+{img_cross_dis}
+}}
+{ind("disabled:checked")} {{
+{img_check_dis}
+}}
+{ind("disabled:indeterminate")} {{
+{img_dash_dis}
 }}
 
 /* ---- ListWidget ---- */
