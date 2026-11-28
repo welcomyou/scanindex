@@ -312,8 +312,10 @@ def test_digitization_audit_text_is_bilingual():
 
     translations.set_lang("en")
     assert _audit_text(
-        "Tên file: mục lục phải là đúng 2 chữ số; hồ sơ phải là đúng 4 chữ số."
-    ) == "Filename: catalog must be exactly two digits; dossier must be exactly four digits."
+        "Tên file: mục lục phải là đúng 2 chữ số; hồ sơ phải là 4 chữ số "
+        "và ký tự số trùng nếu có (vd 0123a)."
+    ) == ("Filename: catalog must be exactly two digits; dossier must be "
+          "4 digits and the duplicate-unit letter if any (e.g. 0123a).")
     translations.set_lang("vi")
 
 

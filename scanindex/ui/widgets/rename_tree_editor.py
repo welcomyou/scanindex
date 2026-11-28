@@ -547,7 +547,8 @@ class _RenameDialog(QDialog):
             rt.Level.MUC_LUC: (
                 "Số mục lục mới (bắt buộc đúng 2 chữ số; hồ sơ, PDF đổi theo):"),
             rt.Level.HO_SO: (
-                "Số hồ sơ mới (bắt buộc đúng 4 chữ số; hoặc dán cả tên 4 đoạn):"),
+                "Số hồ sơ mới (4 chữ số, có thể thêm 1 ký tự số trùng "
+                "vd 0001a; hoặc dán cả tên 4 đoạn):"),
         }[level])
         lbl_new = QLabel(hint)
         lbl_new.setStyleSheet(f"color: {COLOR_TEXT}; font: 600 13px '{FONT_UI}';")

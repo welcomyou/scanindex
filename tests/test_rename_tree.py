@@ -97,7 +97,8 @@ def test_validate_component_rejects_bad_values():
     with pytest.raises(ValueError):
         rt.validate_component("Phông", "a-b")  # dấu "-" phá cú pháp tách đoạn
     assert rt.validate_component("Mục lục", " 02 ") == "02"
-    # Độ rộng bắt buộc: mục lục 2 chữ số, hồ sơ 4 chữ số.
+    # Độ rộng bắt buộc: mục lục 2 chữ số; hồ sơ 4 chữ số và ký tự số trùng
+    # nếu có theo CV 14748-CV/VPTW (0001 hoặc 0001a).
     assert rt.validate_component("Mục lục", "02",
                                  level=rt.Level.MUC_LUC) == "02"
     with pytest.raises(ValueError, match="đúng 2 chữ số"):
@@ -106,16 +107,22 @@ def test_validate_component_rejects_bad_values():
         rt.validate_component("Mục lục", "0a", level=rt.Level.MUC_LUC)
     assert rt.validate_component("Hồ sơ", "0009",
                                  level=rt.Level.HO_SO) == "0009"
-    with pytest.raises(ValueError, match="đúng 4 chữ số"):
+    assert rt.validate_component("Hồ sơ", "0009a",
+                                 level=rt.Level.HO_SO) == "0009a"
+    assert rt.validate_component("Hồ sơ", "0009A",
+                                 level=rt.Level.HO_SO) == "0009A"
+    with pytest.raises(ValueError, match="ký tự số trùng"):
         rt.validate_component("Hồ sơ", "009", level=rt.Level.HO_SO)
+    with pytest.raises(ValueError, match="ký tự số trùng"):
+        rt.validate_component("Hồ sơ", "0009ab", level=rt.Level.HO_SO)
     # Mã định danh / phông không bị ép độ rộng.
     assert rt.validate_component("Phông", "B.009") == "B.009"
 
 
 def test_rename_width_enforced_in_planner(tree):
-    """plan_folder_rename ép độ rộng: hồ sơ 4 số, mục lục 2 số."""
+    """plan_folder_rename ép độ rộng: hồ sơ 4 số + ký tự trùng, mục lục 2 số."""
     hs = Path(MDD) / PHONG / "01" / f"{MDD}-{PHONG}-01-0002"
-    with pytest.raises(ValueError, match="đúng 4 chữ số"):
+    with pytest.raises(ValueError, match="ký tự số trùng"):
         rt.plan_folder_rename(tree, hs, "009")
     with pytest.raises(ValueError, match="đúng 2 chữ số"):
         rt.plan_folder_rename(tree, Path(MDD) / PHONG / "01", "3")

@@ -36,9 +36,10 @@ này KHÔNG thuộc định danh: đổi mã cha / di chuyển / đánh số l�
 verbatim (``PdfName.extra``), kể cả khi số thứ tự được gán số mới.
 
 Độ rộng số BẮT BUỘC (``LEVEL_WIDTH`` / ``PDF_STT_WIDTH``): Mục lục đúng 2
-chữ số, Hồ sơ đúng 4 chữ số, số thứ tự PDF (NNN) đúng 3 chữ số — ép khi
-người dùng nhập (``validate_component`` / ``plan_pdf_rename_stt``) và khi
-đánh số tự động.
+chữ số, số thứ tự PDF (NNN) đúng 3 chữ số — ép khi người dùng nhập
+(``validate_component`` / ``plan_pdf_rename_stt``) và khi đánh số tự động.
+Hồ sơ là 4 chữ số và ký tự số trùng nếu có (HD 40-HD/VPTW, sửa đổi bởi CV
+14748-CV/VPTW: ``0001``, ``0001a`` — xem ``_HO_SO_CODE_RE``).
 
 Ngoài đổi tên tại chỗ, module còn lập kế hoạch **di chuyển** qua cha khác
 (``plan_folder_move``): mục lục sang phông khác, hồ sơ sang mục lục khác,
@@ -96,9 +97,11 @@ LEVEL_LABELS = {
 }
 
 # Độ rộng BẮT BUỘC của số theo cấp (mã định danh / phông là mã tự do):
-# Mục lục đúng 2 chữ số, Hồ sơ đúng 4 chữ số, số thứ tự PDF đúng 3 chữ số.
+# Mục lục đúng 2 chữ số, số thứ tự PDF đúng 3 chữ số. Hồ sơ theo CV
+# 14748-CV/VPTW: 4 chữ số và ký tự số trùng nếu có (vd. 0123a).
 LEVEL_WIDTH = {Level.MUC_LUC: 2, Level.HO_SO: 4}
 PDF_STT_WIDTH = 3
+_HO_SO_CODE_RE = re.compile(r"[0-9]{4}[A-Za-z]?")
 
 
 @dataclass(frozen=True)
@@ -177,7 +180,8 @@ def validate_component(label: str, value: str,
     """Validate mã người dùng nhập cho cấp đang đổi tên. Raise ValueError.
 
     Với ``level`` thuộc ``LEVEL_WIDTH``: mã bắt buộc là ĐÚNG số chữ số quy
-    định, toàn chữ số (Mục lục 2 số, Hồ sơ 4 số).
+    định, toàn chữ số (Mục lục 2 số). Riêng Hồ sơ là 4 chữ số và ký tự số
+    trùng nếu có theo CV 14748-CV/VPTW (``0001`` hoặc ``0001a``).
     """
     text = str(value or "").strip()
     if not text:
@@ -193,6 +197,13 @@ def validate_component(label: str, value: str,
             f"{label} không được chứa dấu \"{SEGMENT_SEP}\" vì đây là dấu phân "
             f"cách đoạn trong tên hồ sơ/file: {text!r}"
         )
+    if level is Level.HO_SO:
+        if not _HO_SO_CODE_RE.fullmatch(text):
+            raise ValueError(
+                f"{label} phải là 4 chữ số và ký tự số trùng nếu có "
+                f"(ví dụ: 0001 hoặc 0001a) — nhận được: {text!r}"
+            )
+        return text
     width = LEVEL_WIDTH.get(level)
     if width is not None and (not text.isdigit() or len(text) != width):
         raise ValueError(

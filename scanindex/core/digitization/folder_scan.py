@@ -18,9 +18,10 @@ Quy tắc (mục 3 của kế hoạch):
     Đúng số đoạn nhưng sai mã cha vẫn là LỘI.
   * Giữ số 0 đầu; nhận cả ``.pdf`` lẫn ``.PDF``; nhận hậu tố tùy chọn sau
     STT (``PdfName.extra`` — giữ tương thích công cụ đổi tên cây).
-  * Độ rộng mã: mục lục đúng 2 chữ số; hồ sơ 4–6 chữ số (quyết định của
-    người dùng — nới hơn chuẩn 4 chữ số của công cụ đổi tên; hồ sơ 5–6 số
-    vẫn chọn/OCR/xuất được, chỉ không đổi tên được bằng quy tắc 4 số).
+  * Độ rộng mã: mục lục đúng 2 chữ số; hồ sơ 4–6 chữ số và ký tự số trùng
+    nếu có theo CV 14748-CV/VPTW (vd. ``0123a`` — quyết định nới 5–6 số
+    của người dùng vẫn giữ nguyên; hồ sơ 5–6 số vẫn chọn/OCR/xuất được,
+    chỉ không đổi tên được bằng quy tắc ép độ rộng của công cụ đổi tên).
   * Mỗi lỗi báo kèm ĐƯỜNG DẪN và LÝ DO; không gộp thành một c-flag. Hồ sơ
     còn lỗi cấu trúc bên trong không được xác nhận xử lý một phần âm thầm.
   * File không phải PDF không vào danh sách OCR (bỏ qua im lặng).
@@ -30,15 +31,19 @@ Module chỉ dùng stdlib để chạy được cả trong thread nền lẫn te
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from scanindex.core import rename_tree as rt
 
 # Độ rộng mã hồ sơ chấp nhận khi QUÉT: 4 (chuẩn công cụ đổi tên) đến 6
-# (nới theo quyết định người dùng — hộp thoại thông tin hồ sơ cũng cho 6).
+# (nới theo quyết định người dùng — hộp thoại thông tin hồ sơ cũng cho 6);
+# kèm tối đa 1 ký tự số trùng cuối theo CV 14748-CV/VPTW (vd. 0123a).
 DOSSIER_CODE_MIN_DIGITS = 4
 DOSSIER_CODE_MAX_DIGITS = 6
+_DOSSIER_CODE_RE = re.compile(
+    rf"[0-9]{{{DOSSIER_CODE_MIN_DIGITS},{DOSSIER_CODE_MAX_DIGITS}}}[A-Za-z]?")
 # STT PDF: chỉ chấp nhận chữ số (không ép đúng 3 số như khi đánh số mới —
 # giữ tương thích dữ liệu cũ có số 0 đầu khác độ dài).
 _MAX_STT_DIGITS = 6
@@ -104,19 +109,19 @@ class FolderScanResult:
 
 
 def _check_code_widths(codes: rt.DossierName, rel: str) -> ScanIssue | None:
-    """Mã mục lục đúng 2 chữ số; mã hồ sơ 4–6 chữ số (số 0 đầu giữ nguyên)."""
+    """Mã mục lục đúng 2 chữ số; mã hồ sơ 4–6 chữ số và ký tự số trùng
+    nếu có (số 0 đầu giữ nguyên, ký tự viết liền sau phần số)."""
     if not (len(codes.muc_luc) == 2 and codes.muc_luc.isdigit()):
         return ScanIssue(
             rel,
             f"Mã mục lục \"{codes.muc_luc}\" phải là đúng 2 chữ số.",
         )
-    if not (codes.ho_so.isdigit()
-            and DOSSIER_CODE_MIN_DIGITS <= len(codes.ho_so)
-            <= DOSSIER_CODE_MAX_DIGITS):
+    if not _DOSSIER_CODE_RE.fullmatch(codes.ho_so):
         return ScanIssue(
             rel,
             f"Mã hồ sơ \"{codes.ho_so}\" phải là {DOSSIER_CODE_MIN_DIGITS}–"
-            f"{DOSSIER_CODE_MAX_DIGITS} chữ số.",
+            f"{DOSSIER_CODE_MAX_DIGITS} chữ số và ký tự số trùng nếu có "
+            f"(vd. 0123a).",
         )
     return None
 
