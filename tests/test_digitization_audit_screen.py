@@ -331,7 +331,7 @@ class _FakeChunkPool:
     def ensure_started(self) -> bool:
         return True
 
-    def map_chunks(self, paths, *, quick, policy, chunk):
+    def map_chunks(self, paths, *, quick, policy, chunk, geometry=False):
         from concurrent.futures import Future
         futs = []
         for i in range(0, len(paths), chunk):
@@ -551,3 +551,69 @@ def test_audit_pool_worker_count_from_env(monkeypatch):
     assert das.ap._configured_workers() == 32
     monkeypatch.setenv("OCRTOOL_AUDIT_WORKERS", "không phải số")
     assert 2 <= das.ap._configured_workers() <= 12
+
+
+def test_review_navigation_bad_and_unknown_files(tmp_path, monkeypatch):
+    """◀/▶ cạnh nhãn tổng kết: bấm nhảy lần lượt qua file không đạt /
+    chưa xác định — cây tự bung nhánh cha (lazy), chọn file và preview mở
+    theo; vị trí i/N cập nhật, tới cuối vòng về đầu, ◀ đi ngược lại."""
+    monkeypatch.setattr(
+        das, "_SETTINGS_FILE", str(tmp_path / "settings.json"))
+    root = tmp_path / "CSDL_SOHOA"
+    pdf_path = _make_tree(root)            # -001 đạt, -002 trượt DPI
+    hs = pdf_path.parent
+    broken = hs / f"{hs.name}-003.pdf"
+    broken.write_bytes(b"%PDF-1.4 khong hop le")   # lỗi đọc → chưa xác định
+
+    _qapp()
+    screen = DigitizationAuditScreen()
+    screen._set_root(root)                 # KHÔNG expand_all — cây còn lazy
+    assert _wait(lambda: screen._last_tree_counts is not None)
+    assert screen._last_tree_counts == (1, 1)
+
+    bad_rel = f"{MDD}/{PHONG}/01/{hs.name}/{hs.name}-002.pdf"
+    broken_rel = f"{MDD}/{PHONG}/01/{hs.name}/{hs.name}-003.pdf"
+    # Danh sách điều hướng theo thứ tự quét, gồm cả file lỗi đọc.
+    assert screen._review_rels == [bad_rel, broken_rel]
+    txt = screen.lbl_audit_stats.text()
+    assert translations.localize_text("1 file không đạt") in txt
+    assert translations.localize_text("1 file chưa xác định") in txt
+    assert screen.lbl_review_pos.text() == ""      # chưa bấm lần nào
+
+    # ▶ lần 1: file trượt DPI — nhánh cha bung lazy, cây chọn đúng file,
+    # preview mở và thẩm định đầy đủ báo Không đạt.
+    screen.btn_next_review.click()
+    assert screen.lbl_review_pos.text() == "1/2"
+    assert bad_rel in screen._item_by_rel          # nhánh đã bung theo rel
+    cur = screen.tree.currentItem()
+    assert cur is not None and cur.data(0, das._ROLE_REL) == bad_rel
+    assert _wait(lambda: screen.info_stack.currentIndex() == 2)
+    assert _wait(lambda: screen._last_audit is not None
+                 and not getattr(screen._last_audit, "quick", False)
+                 and not screen._last_audit.error)
+    assert screen.chip_verdict.text() == (
+        translations.localize_text("Không đạt"))
+
+    # ▶ lần 2: file hỏng — chip báo lỗi thẩm định (nhóm chưa xác định).
+    screen.btn_next_review.click()
+    assert screen.lbl_review_pos.text() == "2/2"
+    assert screen.tree.currentItem().data(0, das._ROLE_REL) == broken_rel
+    assert _wait(lambda: screen._last_audit is not None
+                 and bool(screen._last_audit.error))
+    assert screen.chip_verdict.text() == (
+        translations.localize_text("Lỗi thẩm định"))
+
+    # ▶ lần 3 vòng về đầu; ◀ quay ngược lại file cuối.
+    screen.btn_next_review.click()
+    assert screen.lbl_review_pos.text() == "1/2"
+    assert screen.tree.currentItem().data(0, das._ROLE_REL) == bad_rel
+    screen.btn_prev_review.click()
+    assert screen.lbl_review_pos.text() == "2/2"
+    assert screen.tree.currentItem().data(0, das._ROLE_REL) == broken_rel
+
+    # Làm mới: danh sách điều hướng reset, vị trí xoá, cụm ◀/▶ ẩn.
+    screen._refresh_tree()
+    assert not screen._review_rels
+    assert screen.lbl_review_pos.text() == ""
+    assert screen._review_nav.isHidden()
+    screen.request_cancel()
