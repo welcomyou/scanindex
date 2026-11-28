@@ -70,6 +70,7 @@ from scanindex.ui.theme import (
     FONT_UI,
     RADIUS_MD,
     SP,
+    indicator_png,
 )
 from scanindex.infra import translations
 
@@ -3381,33 +3382,6 @@ def _preview_cache_dir() -> str:
     return d
 
 
-def _ensure_check_mark_png() -> str:
-    """Tạo file PNG dấu ✓ trắng (runtime) cho QSS ``::indicator:checked``.
-
-    QSS thuần không vẽ được glyph; dùng image: url() với PNG tự sinh bằng
-    QPainter để ô check hiển thị DẤU CHECK thay vì chỉ đổ đầy màu ô.
-    """
-    from PySide6.QtGui import QImage, QPen
-
-    out_dir = os.path.join(get_base_dir(), "temp", "secret_scan_ui")
-    os.makedirs(out_dir, exist_ok=True)
-    out = os.path.join(out_dir, "check_mark.png")
-    size = 32
-    img = QImage(size, size, QImage.Format.Format_ARGB32)
-    img.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(img)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    pen = QPen(QColor("#ffffff"), 5)
-    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-    painter.setPen(pen)
-    painter.drawLine(8, 17, 14, 23)
-    painter.drawLine(14, 23, 24, 10)
-    painter.end()
-    img.save(out, "PNG")
-    return out
-
-
 def _derive_scan_root(matches: list[SecretScanMatch]) -> str:
     """Suy thư mục quét gốc từ dòng đầu của danh sách đã xuất:
     "Đường dẫn đầy đủ" = gốc + sep + "File (trong thư mục quét)".
@@ -4169,7 +4143,7 @@ class SecretFileScanScreen(ScreenContent):
             f" border-radius: 3px; }}"
             f"QTableWidget::indicator:checked {{ background: {COLOR_ACCENT};"
             f" border: 1px solid white;"
-            f' image: url("{_ensure_check_mark_png().replace(os.sep, "/")}"); }}'
+            f' image: url("{indicator_png("check", "#ffffff")}"); }}'
         )
 
         left = QWidget()
