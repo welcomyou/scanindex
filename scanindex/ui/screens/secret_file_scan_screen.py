@@ -4773,7 +4773,7 @@ class SecretFileScanScreen(ScreenContent):
             except Exception:
                 history = []
             history_lines = [
-                "• "
+                "• Lượt cũ · "
                 + _scan_mode_label(str(h.get("mode") or ""))
                 + f" — bắt đầu {str(h.get('started_at') or '?').replace('T', ' ')}"
                 + f" · {int(h.get('done') or 0)} file, lỗi "
@@ -4791,12 +4791,12 @@ class SecretFileScanScreen(ScreenContent):
             lines = []
             if history_lines:
                 lines.append(
-                    "Lịch sử quét đã hoàn tất của thư mục này "
-                    "(sổ scan_progress, tối đa 5 lượt mới nhất):"
+                    "Lịch sử CÁC LƯỢT ĐÃ HOÀN TẤT của thư mục này (không phải "
+                    "lượt sắp chạy; tối đa 5 lượt mới nhất):"
                 )
                 lines += history_lines
                 lines.append("")
-            lines.append("Kế hoạch \"Tìm tiếp\" (dùng nguồn kế thừa rộng nhất):")
+            lines.append("Kế hoạch LƯỢT NÀY (Tìm tiếp — dùng nguồn kế thừa rộng nhất):")
             if counts["cached"]:
                 lines.append(
                     f"• {counts['cached']} file đã có kết quả đầy đủ trong "
@@ -4805,7 +4805,8 @@ class SecretFileScanScreen(ScreenContent):
             if counts["carry"]:
                 lines.append(
                     f"• {counts['carry']} file mang kết luận cũ (đã có dòng "
-                    "mật lần trước) — bỏ qua"
+                    "mật lần trước) — bỏ qua, KHÔNG quét lại; dòng cũ giữ "
+                    "nguyên số trang gốc nên có thể là trang ≤ 10"
                 )
             if counts["skip"]:
                 lines.append(f"• {counts['skip']} file đã phủ hết trang — bỏ qua")
@@ -6245,6 +6246,16 @@ class SecretFileScanScreen(ScreenContent):
                                             else "chưa xác nhận LightGBM — "
                                             "cần xem lại"
                                         )
+                                # Đánh dấu dòng KẾ THỪA để không bị đọc nhầm
+                                # là phát hiện mới của lượt này (trang giữ số
+                                # gốc — có thể là trang ≤ cửa sổ lượt trước).
+                                note2 = str(fixed.get("note") or "")
+                                if "kế thừa từ lượt quét trước" not in note2:
+                                    fixed["note"] = (
+                                        f"{note2}; kế thừa từ lượt quét trước"
+                                        if note2
+                                        else "kế thừa từ lượt quét trước"
+                                    )
                                 fixed_dicts.append(fixed)
                             for fixed in fixed_dicts:
                                 try:
