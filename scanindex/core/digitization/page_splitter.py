@@ -878,7 +878,16 @@ def predict_doc_starts(
     canonical_json_path: str,
     threshold: float = DEFAULT_THRESHOLD,
     progress_cb: Callable[[int, int], None] | None = None,
+    force_first_page: bool = True,
 ) -> dict[str, Any]:
+    """Dự đoán trang đầu văn bản.
+
+    ``force_first_page``: ép trang 0 là trang đầu văn bản. Mặc định True —
+    mọi canonical quét TOÀN file thì trang đầu tiên luôn mở đầu một văn bản
+    (heuristic của Số hóa lưu trữ). Cửa sổ cắt GIỮA file (Tìm tiếp của Rà
+    soát file mật) phải truyền False: trang 0 cửa sổ là trang thường, việc
+    ép oan sẽ biến dấu ứng viên ở trang đó thành "được xác nhận" dù model
+    từ chối → dừng sớm giả so với quét toàn file."""
     model = load_model()
     if model is None:
         raise FileNotFoundError("doc_start LightGBM model not found")
@@ -916,7 +925,7 @@ def predict_doc_starts(
     for row, score in zip(rows, scores):
         page_index = int(row["page_index"])
         is_start = float(score) >= threshold
-        if page_index == 0:
+        if page_index == 0 and force_first_page:
             is_start = True
         if is_start:
             start_pages.add(page_index)

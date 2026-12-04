@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -184,6 +185,11 @@ class ResumeDecision:
     mode: str
     prog: object | None = None
     rescan_abs: list[str] = field(default_factory=list)
+    # P2-review: RESTART do NGƯỜI DÙNG bấm "Quét lại từ đầu" (khác với
+    # RESTART tự động khi thư mục chưa có journal). Với Tìm tiếp, restart_full
+    # = quét THẬT toàn bộ: không tra cache "thorough", không kế thừa cửa sổ
+    # thorough10/fast — đúng lời hứa trên hộp thoại.
+    restart_full: bool = False
 
 
 @dataclass
@@ -1361,13 +1367,33 @@ def _detect_secret_on_page(canonical_doc: dict, page_index: int) -> str | None:
     return None
 
 
-def _doc_start_pages(canonical_json_path: str) -> tuple[list[int], str]:
+def _doc_start_pages(
+    canonical_json_path: str, force_first_page: bool = True
+) -> tuple[list[int], str]:
+    """Trang đầu văn bản theo LightGBM.
+
+    ``force_first_page``: luật "trang 0 chắc chắn là trang đầu văn bản" của
+    page_splitter CHỈ đúng khi cửa sổ quét bắt đầu từ trang 0 của FILE GỐC
+    (quét toàn file / N trang đầu). Cửa sổ Tìm tiếp bắt đầu giữa file —
+    trang 0 cửa sổ là trang thường, phải để model quyết định (bật force oan
+    sẽ nhận dấu ứng viên ở trang đầu cửa sổ dù model từ chối → dừng sớm giả)."""
     from scanindex.core.digitization import page_splitter
 
-    result = page_splitter.predict_doc_starts(canonical_json_path)
+    result = page_splitter.predict_doc_starts(
+        canonical_json_path, force_first_page=force_first_page
+    )
     pages = [int(p) for p in (result.get("start_pages") or [])]
     pages = sorted(set(p for p in pages if p >= 0))
-    return pages or [0], f"LightGBM: {len(pages or [0])} trang đầu văn bản"
+    if not pages and not force_first_page:
+        # Review P1: cửa sổ GIỮA file + model không xác nhận trang nào →
+        # KHÔNG chấp nhận ứng viên nào. Fallback "rỗng → thêm trang 0" của
+        # bản cũ là luật riêng của quét-from-trang-0: tự thêm ở đây làm
+        # Tìm tiếp nhận oan dấu ở trang đầu cửa sổ (trang thường của file
+        # gốc) DESPITE force=False — vượt qua cả fix force ở page_splitter.
+        return [], "LightGBM: không xác nhận được trang đầu văn bản trong cửa sổ"
+    if not pages:
+        pages = [0]  # quét toàn file / N trang đầu: trang 0 luôn mở đầu văn bản
+    return pages, f"LightGBM: {len(pages)} trang đầu văn bản"
 
 
 def _all_page_indices(canonical: dict) -> list[int]:
@@ -1462,6 +1488,131 @@ def _thorough_page_window(total_pages: int, page_limit: int) -> list[int]:
     return list(range(total))
 
 
+# Nguồn kế thừa của chế độ "Tìm tiếp" (thorough_cont), theo thứ tự ưu tiên:
+# kết quả "Tìm kỹ 10 trang đầu" phủ rộng nhất nên ưu tiên trước; file chỉ
+# từng quét "Tìm nhanh" thì quét tiếp từ trang 2. Key = mode_key của registry
+# entry, value = số trang ĐÃ quét của nguồn đó (cửa sổ Tìm tiếp bắt đầu sau).
+CONT_SOURCE_WINDOWS: tuple[tuple[str, int], ...] = (
+    ("thorough10", 10),
+    ("fast", 1),
+)
+
+
+def _pdf_page_count(path: str) -> int:
+    """Tổng số trang của file — CHỈ đọc header PDF (không OCR, vài ms).
+    Không phải PDF (ảnh) → 1 trang. DOC/DOCX hoặc file lỗi → -1 (caller
+    rơi về quét toàn bộ thay vì cửa sổ)."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in {".doc", ".docx"}:
+        return -1  # số trang DOC/DOCX không đọc được rẻ — quét toàn bộ
+    if ext != ".pdf":
+        return 1  # ảnh đầu vào luôn 1 trang
+    import fitz
+
+    try:
+        with _FITZ_LOCK:
+            with fitz.open(path) as doc:
+                return len(doc)
+    except Exception:
+        return -1
+
+
+def _derive_status_from_matches(match_dicts: list[dict]) -> str:
+    """Suy trạng thái registry từ dòng mật của journal — registry lưu status
+    nhưng journal chỉ giữ matches + note. Note "chưa xác nhận LightGBM" là
+    dấu hiệu duy nhất của trạng thái unconfirmed (dương có cảnh báo)."""
+    for d in match_dicts:
+        if "chưa xác nhận LightGBM" in str((d or {}).get("note") or ""):
+            return "unconfirmed"
+    return "confirmed_positive" if match_dicts else "clean"
+
+
+def _journal_matches_equal(a: list[dict], b: list[dict]) -> bool:
+    """Hai danh sách kết luận có giống hệt nhau không (so tổng thể, không
+    đòi hỏi thứ tự key) — dùng để phát hiện entry registry stale so với
+    journal (crash giữa hai lần ghi)."""
+    if len(a) != len(b):
+        return False
+    return json.dumps(a, sort_keys=True, ensure_ascii=False) == json.dumps(
+        b, sort_keys=True, ensure_ascii=False
+    )
+
+
+def _continue_classify(
+    registry,  # FileRegistry | None
+    path: str,
+    size: int,
+    mtime: float,
+    total_pages: int,
+    word_document: bool,
+) -> tuple[str, list[dict], str, int]:
+    """Phân loại MỘT file cho chế độ "Tìm tiếp" — hàm thuần để test.
+
+    Tra registry theo fingerprint (size + mtime), BẤ QUẢ version app, cho
+    từng nguồn kế thừa theo ``CONT_SOURCE_WINDOWS``:
+
+    - ("carry", old_dicts, status, 0)  : lần trước ĐÃ có dòng mật → file đã
+      kết luận như Tìm kỹ (dừng ở dấu đầu tiên) → bỏ qua, mang dòng cũ lên.
+    - ("skip", [], status, offset)     : sạch trong cửa sổ cũ VÀ không còn
+      trang nào sau cửa sổ → bỏ qua.
+    - ("window", [], status, offset)   : sạch trong cửa sổ cũ, còn trang →
+      chỉ quét các trang SAU cửa sổ (offset = số trang đã quét).
+    - ("full", [], "", 0)              : không có nguồn hợp lệ (file mới /
+      đã đổi / DOC-DOCX) → quét toàn bộ.
+
+    ``total_pages`` -1 = không đếm được (DOC/lỗi) → "full".
+    """
+    if registry is not None:
+        for src_mode, offset in CONT_SOURCE_WINDOWS:
+            hit = registry.lookup_fingerprint(path, size, mtime, src_mode)
+            if hit is None:
+                continue
+            old_dicts, old_status, _entry_version = hit
+            if old_dicts:
+                return ("carry", old_dicts, str(old_status), 0)
+            if word_document:
+                # DOC/DOCX: native text, không OCR — quét toàn bộ rẻ và
+                # đơn giản hơn đếm trang.
+                return ("full", [], "", 0)
+            if total_pages < 0:
+                return ("full", [], "", 0)
+            if total_pages <= offset:
+                return ("skip", [], str(old_status), offset)
+            return ("window", [], str(old_status), offset)
+    return ("full", [], "", 0)
+
+
+def _rebase_match_pages(matches: list, offset: int) -> None:
+    """Đổi chỉ số CỬA SỔ → chỉ số FILE GỐC cho ``page_number`` của matches
+    "Tìm tiếp" (dấu ở trang 15 của file gốc hiển thị/là trang 15, không phải
+    trang 5 của cửa sổ).
+
+    CHỈ rebase matches — canonical (RAM lẫn json) phải GIỮ nguyên chỉ số cửa
+    sổ: cả LightGBM (force trang 0) lẫn KIE (`worker.run_job` tra
+    ``pages[ordinal]`` theo VỊ TRÍ danh sách; `engine._run_layoutlmv3` so
+    ``selected_pages`` với vị trí enumerate) đều làm việc trên ordinal dày
+    đặc 0..N-1 của canonical. Caller truyền ``ordinal_offset`` cho các pass
+    KIE/giải mật để quy đổi ngược (match.page_number - offset = ordinal
+    cửa sổ). Gọi SAU khi dò dấu + LightGBM xong (chúng chạy nội bộ trên chỉ
+    số cửa sổ) và TRƯỚC khi expose matches ra ngoài (UI/journal/registry)."""
+    offset = int(offset or 0)
+    if offset <= 0:
+        return
+    for match in matches:
+        if isinstance(match, dict):  # match nạp từ journal/registry
+            try:
+                match["page_number"] = (
+                    int(match.get("page_number") or 1) + offset
+                )
+            except (TypeError, ValueError):
+                continue
+            continue
+        try:
+            match.page_number = int(match.page_number or 1) + offset
+        except (TypeError, ValueError):
+            continue
+
+
 def _pdf_file_kind(pdf_path: str) -> str:
     """File-level classify (digital/scan/…) — quyết định có cần xoay trang.
     Lỗi → "scan" (an toàn: vẫn xoay như trước)."""
@@ -1512,6 +1663,7 @@ def _process_and_detect_streaming(
     rotate: bool = False,
     ocr_workers: int | None = None,
     file_work_dir: str = "",
+    page_start: int = 0,
 ) -> tuple[dict, list[SecretScanMatch], list[int] | None, str]:
     """OCR + dò dấu SONG SONG theo từng trang; dừng sớm theo dấu ĐƯỢC XÁC NHẬN.
 
@@ -1523,9 +1675,12 @@ def _process_and_detect_streaming(
     (không bao giờ âm tính im lặng). Khi cần xoay, từng lượt được cắt riêng
     rồi xoay riêng; rebase chỉ số theo ``page_index`` của từng record (không
     ghép vị trí). Canonical giữ prefix liên tục đến trang dấu được chấp nhận
-    (bất biến cho LightGBM/KIE lọc theo ordinal). Trả về
-    ``(canonical, matches, rotations, mark_status)`` với ``mark_status`` ∈
-    ``none | accepted | dropped_continued | lgbm_error_unconfirmed``.
+    (bất biến cho LightGBM/KIE lọc theo ordinal). ``page_start`` = cửa sổ
+    Tìm tiếp bắt đầu từ trang nào của file gốc (>0): tắt luật "trang 0 là
+    trang đầu văn bản" của LightGBM vì trang đầu cửa sổ là trang thường.
+    Trả về ``(canonical, matches, rotations, mark_status)`` với
+    ``mark_status`` ∈ ``none | accepted | dropped_continued |
+    lgbm_error_unconfirmed``.
     """
     from scanindex.core.kie.json_utils import make_document_stub
     from scanindex.core.ocr.text_normalizer import OCR_TEXT_NORMALIZATION
@@ -1582,7 +1737,9 @@ def _process_and_detect_streaming(
         _assert_dense_prefix_upto(abs_page_idx)
         try:
             _finalize_canonical(canonical, json_path)  # LightGBM đọc từ file
-            doc_start_pages, lgbm_note = _doc_start_pages(json_path)
+            doc_start_pages, lgbm_note = _doc_start_pages(
+                json_path, force_first_page=(page_start <= 0)
+            )
         except Exception as exc:
             log_cb(f"LightGBM lỗi, không xác nhận trang đầu văn bản: {exc}")
             lgbm_error = True
@@ -2069,6 +2226,7 @@ def _apply_declassification_notes(
     canonical_json_path: str | None = None,
     allow_model: bool = True,
     fields_override: dict[int, list[dict] | None] | None = None,
+    ordinal_offset: int = 0,
 ) -> None:
     """Gắn ghi chú "Đáp ứng thời gian giải mật" khi đã quá thời hạn mật.
 
@@ -2092,9 +2250,14 @@ def _apply_declassification_notes(
     toàn cục chỉ là TỐI ƯU: giữa store và apply, writer khác có thể chạm
     ngưỡng và clear cache — applier deferred (allow_model=False) không được
     phép rơi về regex/thiếu fields mà vẫn đánh dấu applied.
-    """
+
+    ``ordinal_offset`` (Tìm tiếp): match.page_number là SỐ TRANG GỐC còn
+    canonical/cache/fields_override dùng ORDINAL CỬA SỔ (vị trí danh sách —
+    hợp đồng của KIE worker/engine). Quy đổi: ordinal = page_number - 1 -
+    ordinal_offset."""
     if not matches:
         return
+    ordinal_offset = max(0, int(ordinal_offset or 0))
     current_year = time.localtime().tm_year
     # Cờ env tắt năm-KIE chặn CẢ cache-read lẫn infer; allow_model=False
     # (baseline/callback deferred) chỉ chặn INFER — cache vẫn đọc được.
@@ -2107,7 +2270,9 @@ def _apply_declassification_notes(
         # Idempotent: bỏ ghi chú giải mật cũ trước khi tính lại (năm KIE có
         # thể khác năm regex baseline — chỉ được tồn tại MỘT ghi chú cuối).
         base_note = _strip_declass_note_details(str(match.note or ""))
-        page_idx = _safe_page_index(match.page_number)
+        page_idx = max(
+            0, _safe_page_index(match.page_number) - ordinal_offset
+        )
         if page_idx not in year_by_page:
             page = (
                 _page_for_index(canonical, page_idx)
@@ -2311,6 +2476,7 @@ def scan_one_file_for_secret_artifact(
     ocr_workers: int | None = None,
     *,
     page_limit: int = 0,
+    page_start: int = 0,
     run_id: str | None = None,
     kie_spool_cb=None,
 ) -> SecretScanArtifact:
@@ -2337,19 +2503,30 @@ def scan_one_file_for_secret_artifact(
       - ``first_page_only=False, page_limit=N>0`` ("Tìm kỹ N trang đầu"):
         như "Tìm kỹ" nhưng chỉ cắt tối đa N trang đầu để xoay/OCR; phần còn
         lại của file không bị đụng tới. Dừng sớm như trên vẫn áp dụng.
+      - ``page_start=N>0`` ("Tìm tiếp"): như "Tìm kỹ" nhưng CHỈ xét các trang
+        SAU trang N của file gốc (phần N trang đầu đã quét ở lượt trước, giữ
+        nguyên kết quả). Kết quả được REBASE về đánh số gốc: dấu ở trang 15
+        của file gốc có ``page_number=15``. Kết hợp ``page_limit`` không có
+        nghĩa liệu ở nhánh này (page_start ưu tiên).
     """
     os.makedirs(file_work_dir, exist_ok=True)
     _precheck_source_readable(source_path)
     ext = os.path.splitext(source_path)[1].lower()
     word_document = ext in {".doc", ".docx"}
+    page_start = max(0, int(page_start or 0))
     if first_page_only:
         mode = "Trang đầu"
+    elif page_start > 0:
+        mode = "Tìm tiếp"
     elif page_limit and int(page_limit) > 0:
         mode = f"Tìm kỹ {int(page_limit)} trang đầu"
     else:
         mode = "Tìm kỹ"
-    # Cửa sổ trang: chỉ cắt tối đa N trang đầu để xoay/OCR (page_limit > 0).
-    windowed = (not first_page_only) and bool(page_limit and int(page_limit) > 0)
+    # Cửa sổ trang: chỉ cắt tối đa N trang đầu để xoay/OCR (page_limit > 0),
+    # hoặc cắt từ trang page_start trở đi (Tìm tiếp).
+    windowed = (not first_page_only) and bool(
+        (page_limit and int(page_limit) > 0) or page_start > 0
+    )
     # Dừng sớm: MỌI chế độ Tìm kỹ đều kết luận ở trang dấu đầu tiên.
     stop_first = not first_page_only
     canonical_json_path = os.path.join(file_work_dir, "ocr.json.zst")
@@ -2420,6 +2597,15 @@ def scan_one_file_for_secret_artifact(
         raise RuntimeError("PDF không có trang")
     if first_page_only:
         page_indices = [0]
+    elif page_start > 0:
+        # "Tìm tiếp": chỉ xét các trang SAU trang page_start của file gốc.
+        # Chỉ số dưới đây là 0-based TRONG CỦA SỔ (window PDF); dấu tìm thấy
+        # sẽ được rebase về đánh số gốc ở cuối nhánh Tìm kỹ (_rebase_match_pages).
+        page_indices = list(range(max(0, total_pages - page_start)))
+        if not page_indices:
+            raise RuntimeError(
+                f"File không còn trang nào sau trang {page_start}"
+            )
     else:
         # "Tìm kỹ" (page_limit=0): mọi trang. "Tìm kỹ N trang đầu": chỉ cửa
         # sổ N trang đầu — phần còn lại của file không bị đụng tới.
@@ -2433,11 +2619,23 @@ def scan_one_file_for_secret_artifact(
         page_indices = [0]
     elif windowed and total_pages > len(page_indices):
         window_pdf = os.path.join(file_work_dir, "window_pages.pdf")
-        scan_pdf = _extract_pdf_pages(source_pdf, window_pdf, page_indices)
-        log_cb(
-            f"Chế độ giới hạn trang: chỉ cắt {len(page_indices)} trang đầu "
-            "để xoay/OCR, phần còn lại của file không được xét."
-        )
+        if page_start > 0:
+            # Tìm tiếp: cắt cửa sổ TRANG SAU của file gốc (page_start..hết);
+            # window PDF chứa đúng các trang đó, đánh số 0-based trong cửa sổ.
+            window_src_indices = list(range(page_start, total_pages))
+            scan_pdf = _extract_pdf_pages(
+                source_pdf, window_pdf, window_src_indices
+            )
+            log_cb(
+                f"Tìm tiếp: chỉ cắt các trang {page_start + 1}–{total_pages} "
+                f"(bỏ qua {page_start} trang đã quét trước đây) để xoay/OCR."
+            )
+        else:
+            scan_pdf = _extract_pdf_pages(source_pdf, window_pdf, page_indices)
+            log_cb(
+                f"Chế độ giới hạn trang: chỉ cắt {len(page_indices)} trang đầu "
+                "để xoay/OCR, phần còn lại của file không được xét."
+            )
 
     note = source_note
     if first_page_only:
@@ -2504,10 +2702,17 @@ def scan_one_file_for_secret_artifact(
             kie_state=deferred_kie,
         )
 
-    # "Tìm kỹ" (cả giới hạn 10 trang lẫn mọi trang): OCR + dò SONG SONG theo
-    # từng trang; dừng sớm khi dấu ứng viên được LightGBM XÁC NHẬN. Xoay trang
-    # cũng theo từng lượt (tránh xoay cả 300 trang rồi mới biết dấu ở trang 3).
-    if windowed:
+    # "Tìm kỹ" (giới hạn N trang / mọi trang / Tìm tiếp): OCR + dò SONG SONG
+    # theo từng trang; dừng sớm khi dấu ứng viên được LightGBM XÁC NHẬN. Xoay
+    # trang cũng theo từng lượt (tránh xoay cả 300 trang rồi mới biết dấu ở
+    # trang 3).
+    if page_start > 0:
+        note = (
+            f"{note}; Tìm tiếp: kiểm từ trang {page_start + 1} đến "
+            f"{total_pages} (bỏ qua {page_start} trang đã quét trước đây), "
+            "dừng khi gặp dấu đầu tiên"
+        )
+    elif windowed:
         note = (
             f"{note}; kiểm tối đa {len(page_indices)} trang đầu, "
             "dừng khi gặp dấu đầu tiên"
@@ -2540,6 +2745,7 @@ def scan_one_file_for_secret_artifact(
         rotate=rotate,
         ocr_workers=ocr_workers,
         file_work_dir=file_work_dir,
+        page_start=page_start,
     )
     # Xác nhận LightGBM đã chạy TỪNG TRANG trong streaming (không còn filter
     # hậu-hội): matches = dấu đã chấp nhận (+ ứng viên chưa xác nhận khi
@@ -2550,16 +2756,26 @@ def scan_one_file_for_secret_artifact(
         artifact_status = "unconfirmed"
     else:
         artifact_status = "clean"
+    # Tìm tiếp: rebase CHỈ match.page_number về đánh số gốc (canonical giữ
+    # nguyên cửa sổ — LightGBM/KIE tra theo vị trí danh sách); các pass KIE
+    # phía dưới quy đổi ngược qua ordinal_offset.
+    _rebase_match_pages(matches, page_start)
     # Cơ quan dự phòng trước, giải mật sau — xem chú thích nhánh Word.
     # GĐ K: PDF Tìm kỹ có thể deferred (OCRTOOL_KIE_DEFERRED=1) — metadata
     # điền vào matches trước khi lượt quét commit (drain cuối lượt).
     deferred_kie = _try_deferred_kie(
         matches, canonical, canonical_json_path, run_id=run_id,
         kie_spool_cb=kie_spool_cb, artifact_status=artifact_status,
+        ordinal_offset=page_start,
     )
     if deferred_kie is None:
-        _apply_kie_org_fallback(matches, canonical_json_path)
-        _apply_declassification_notes(matches, canonical, canonical_json_path)
+        _apply_kie_org_fallback(
+            matches, canonical_json_path, ordinal_offset=page_start
+        )
+        _apply_declassification_notes(
+            matches, canonical, canonical_json_path,
+            ordinal_offset=page_start,
+        )
     return SecretScanArtifact(
         matches=matches,
         source_pdf=scan_pdf,
@@ -2581,6 +2797,7 @@ def scan_one_file_for_secret(
     ocr_workers: int | None = None,
     *,
     page_limit: int = 0,
+    page_start: int = 0,
 ) -> list[SecretScanMatch]:
     return scan_one_file_for_secret_artifact(
         source_path=source_path,
@@ -2591,6 +2808,7 @@ def scan_one_file_for_secret(
         log_cb=log_cb,
         ocr_workers=ocr_workers,
         page_limit=page_limit,
+        page_start=page_start,
     ).matches
 
 
@@ -2764,6 +2982,7 @@ def _apply_kie_org_fallback(
     canonical_json_path: str | None,
     allow_model: bool = True,
     fields_override: dict[int, list[dict] | None] | None = None,
+    ordinal_offset: int = 0,
 ) -> None:
     """Điền tên cơ quan dự phòng (KIE) cho file mật không tra được tên.
 
@@ -2786,9 +3005,15 @@ def _apply_kie_org_fallback(
     ``fields_override`` (R3-03): fields của job truyền TRỰC TIẾP — cache
     chỉ là tối ưu, không phải nơi giữ duy nhất của kết quả bắt buộc (giữa
     store và apply, writer khác có thể clear cache).
+
+    ``ordinal_offset`` (Tìm tiếp): match.page_number là SỐ TRANG GỐC còn
+    canonical/cache/fields_override dùng ORDINAL CỬA SỔ (vị trí danh sách —
+    hợp đồng của KIE worker/engine). Quy đổi: ordinal = page_number - 1 -
+    ordinal_offset.
     """
     if not matches:
         return
+    ordinal_offset = max(0, int(ordinal_offset or 0))
     if os.environ.get("SECRET_SCAN_DISABLE_KIE_ORG", "").lower() in {"1", "true"}:
         return
     canonical_json_path = str(canonical_json_path or "")
@@ -2806,7 +3031,9 @@ def _apply_kie_org_fallback(
             org_code = _org_code_from_filename(match.source_path)
             if org_code and lookup.get(org_code):
                 continue  # tra được tên theo danh mục → không cần dự phòng
-            page_idx = _safe_page_index(match.page_number)
+            page_idx = max(
+                0, _safe_page_index(match.page_number) - ordinal_offset
+            )
             if page_idx not in name_by_page:
                 override = (
                     fields_override.get(page_idx, _KIE_CACHE_MISS)
@@ -2841,11 +3068,17 @@ def _kie_needed_pages(
     matches: list[SecretScanMatch],
     canonical: dict,
     canonical_json_path: str | None,
+    ordinal_offset: int = 0,
 ) -> set[int]:
     """P1-08 (planner): CHỈ các trang THỰC SỰ cần model KIE — giữ nguyên các
     điều kiện skip của hai pass (tắt bằng SECRET_SCAN_DISABLE_KIE_ORG/_YEAR,
     tên cơ quan tra được theo danh mục, ngày rõ < 3 ứng viên). Trang đã có
-    cache field (đã infer trước đó) cũng không cần job."""
+    cache field (đã infer trước đó) cũng không cần job.
+
+    Trả ORDINAL CỬA SỔ (vị trí danh sách trong canonical — hợp đồng của KIE
+    worker/engine), đã quy đổi từ match.page_number qua ``ordinal_offset``
+    (Tìm tiếp)."""
+    ordinal_offset = max(0, int(ordinal_offset or 0))
     org_enabled = (
         os.environ.get("SECRET_SCAN_DISABLE_KIE_ORG", "").lower()
         not in {"1", "true"}
@@ -2862,7 +3095,9 @@ def _kie_needed_pages(
         lookup = {}
     needed: set[int] = set()
     for match in matches:
-        page_idx = _safe_page_index(match.page_number)
+        page_idx = max(
+            0, _safe_page_index(match.page_number) - ordinal_offset
+        )
         if page_idx in needed:
             continue
         cached = _kie_cached_fields(canonical_json_path or "", page_idx)
@@ -2918,6 +3153,7 @@ def _try_deferred_kie(
     needed_override=None,
     kie_spool_cb=None,
     artifact_status: str = "confirmed_positive",
+    ordinal_offset: int = 0,
 ) -> dict | None:
     """GĐ K: bàn giao KIE cho coordinator (pool process session riêng) khi
     bật ``OCRTOOL_KIE_DEFERRED=1``. Trả **state dict** nếu ĐÃ nhận (caller
@@ -2940,7 +3176,12 @@ def _try_deferred_kie(
     submit (job đọc spool copy) và ghi nghĩa vụ `kspool` vào journal SAU khi
     nhận — restart chỉ resubmit KIE (OCR-call = 0) khi snapshot còn hợp lệ.
 
+    ``ordinal_offset`` (Tìm tiếp): quy đổi match.page_number (số trang gốc)
+    → ordinal cửa sổ cho planner/baseline/callback — hợp đồng KIE là VỊ TRÍ
+    danh sách trang trong canonical.
+
     Kết luận về dấu không phụ thuộc đường này; không bao giờ fail lượt quét."""
+    ordinal_offset = max(0, int(ordinal_offset or 0))
     request_stop = getattr(_scan_run_ctx, "request_producer_stop", None)
     producer_stop = getattr(_scan_run_ctx, "producer_stop", None)
     try:
@@ -2951,7 +3192,10 @@ def _try_deferred_kie(
         if needed_override is not None:
             needed = {int(o) for o in needed_override}
         else:
-            needed = _kie_needed_pages(matches, canonical, canonical_json_path)
+            needed = _kie_needed_pages(
+                matches, canonical, canonical_json_path,
+                ordinal_offset=ordinal_offset,
+            )
         if not needed:
             # Không trang nào cần model: đường đồng bộ (regex/lookup) tự xử
             # — trước đây vẫn tạo job rồi bỏ cả hai pass khi model lỗi.
@@ -2961,7 +3205,8 @@ def _try_deferred_kie(
         # Baseline KHÔNG model trước khi bàn giao: năm rõ/ghi chú regex có
         # sẵn như đường đồng bộ khi model lỗi (sync-on-error == pure regex).
         _apply_declassification_notes(
-            matches, canonical, canonical_json_path, allow_model=False
+            matches, canonical, canonical_json_path, allow_model=False,
+            ordinal_offset=ordinal_offset,
         )
         # Reserve durable storage before copying/submitting. Failure preserves
         # detection as resumable and stops this producer.
@@ -3024,11 +3269,13 @@ def _try_deferred_kie(
                     _apply_kie_org_fallback(
                         matches, canonical_json_path, allow_model=False,
                         fields_override=fields_local,
+                        ordinal_offset=ordinal_offset,
                     )
                     _apply_declassification_notes(
                         matches, canonical, canonical_json_path,
                         allow_model=False,
                         fields_override=fields_local,
+                        ordinal_offset=ordinal_offset,
                     )
                     # Chốt applied SAU khi đã dùng ĐẦY ĐỦ kết quả job.
                     state["applied"] = True
@@ -3226,6 +3473,8 @@ _SUMMARY_ROWS = [
     ("scanned", "File quét mới"),
     ("skipped", "File kế thừa lượt quét trước"),
     ("cache_skipped", "File bỏ qua nhờ cache (không đổi)"),
+    ("carried", "File mật giữ kết luận cũ (Tìm tiếp)"),
+    ("cont_skipped", "File hết trang bỏ qua (Tìm tiếp)"),
     ("junk", "File hỏng bỏ qua"),
     ("failures", "File lỗi"),
     ("updated", "File mật cập nhật kết quả"),
@@ -3245,6 +3494,7 @@ def _scan_mode_label(mode_key: str) -> str:
         "fast": "Tìm nhanh (trang đầu)",
         "thorough10": "Tìm kỹ 10 trang đầu",
         "thorough": "Tìm kỹ (mọi trang)",
+        "thorough_cont": "Tìm tiếp (quét phần còn lại)",
     }.get(mode_key, str(mode_key or ""))
 
 
@@ -3902,7 +4152,7 @@ class SecretFileScanScreen(ScreenContent):
             return
         self._pool_warm_started = True
         self._status_changed.emit("Đang khởi tạo OCR...")
-        # Nút Bắt đầu quét mờ cho đến khi pool sẵn sàng (xem _on_pool_ready).
+        # Nút Quét mờ cho đến khi pool sẵn sàng (xem _on_pool_ready).
         # _set_running_ui(False) luôn bật lại nút, nên ta disable trực tiếp
         # và để _on_pool_ready bật lại khi xong.
         self.btn_run.setEnabled(False)
@@ -3960,13 +4210,13 @@ class SecretFileScanScreen(ScreenContent):
         )
         row.addWidget(self.folder_edit, 1)
 
-        self.btn_browse = QPushButton("📁  Chọn thư mục")
+        self.btn_browse = QPushButton("📁  Thư mục")
         self.btn_browse.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_browse.setStyleSheet(self._secondary_btn_qss())
         self.btn_browse.clicked.connect(self._browse_folder)
         row.addWidget(self.btn_browse)
 
-        self.btn_load_file = QPushButton("📊  Load từ file")
+        self.btn_load_file = QPushButton("📊  Nhập file")
         self.btn_load_file.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_load_file.setStyleSheet(self._secondary_btn_qss())
         self.btn_load_file.setToolTip(
@@ -3981,7 +4231,7 @@ class SecretFileScanScreen(ScreenContent):
         self.btn_load_file.clicked.connect(self._load_from_file_clicked)
         row.addWidget(self.btn_load_file)
 
-        self.btn_run = QPushButton("Bắt đầu quét")
+        self.btn_run = QPushButton("Quét")
         self.btn_run.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_run.setStyleSheet(self._primary_btn_qss())
         self.btn_run.clicked.connect(self._run_clicked)
@@ -3995,7 +4245,7 @@ class SecretFileScanScreen(ScreenContent):
         self.btn_export.clicked.connect(self._export_clicked)
         row.addWidget(self.btn_export)
 
-        self.btn_copy = QPushButton("📄  Sao chép file mật")
+        self.btn_copy = QPushButton("📄  Chép file mật")
         self.btn_copy.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_copy.setStyleSheet(self._secondary_btn_qss())
         self.btn_copy.setEnabled(False)
@@ -4013,7 +4263,7 @@ class SecretFileScanScreen(ScreenContent):
         self.btn_stop.setVisible(False)
         row.addWidget(self.btn_stop)
 
-        self.btn_clear_history = QPushButton("Xóa lịch sử quét")
+        self.btn_clear_history = QPushButton("Xóa lịch sử")
         self.btn_clear_history.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_clear_history.setStyleSheet(self._secondary_btn_qss())
         self.btn_clear_history.setToolTip(
@@ -4055,7 +4305,7 @@ class SecretFileScanScreen(ScreenContent):
         )
         status_row.addWidget(self.history_checkbox)
 
-        # Chế độ quét: nhanh / kỹ giới hạn 10 trang / kỹ mọi trang.
+        # Chế độ quét: nhanh / kỹ giới hạn 10 trang / kỹ mọi trang / tìm tiếp.
         # Mặc định "Tìm kỹ (mọi trang)": bản release tải về chạy lần đầu
         # KHÔNG được bỏ sót dấu mật nằm sau trang 1 — muốn nhanh thì người
         # dùng tự chuyển "Tìm nhanh" trong phiên.
@@ -4064,6 +4314,7 @@ class SecretFileScanScreen(ScreenContent):
             ("Tìm nhanh (trang đầu)", "fast"),
             ("Tìm kỹ 10 trang đầu", "thorough10"),
             ("Tìm kỹ (mọi trang)", "thorough"),
+            ("Tìm tiếp (quét phần còn lại)", "thorough_cont"),
         ):
             self.mode_combo.addItem(label, key)
         self.mode_combo.setCurrentIndex(
@@ -4077,7 +4328,12 @@ class SecretFileScanScreen(ScreenContent):
                 "SONG SONG theo lượt nhỏ, DỪNG ngay khi gặp trang đầu tiên có\n"
                 "dấu — OCR các trang sau cũng ngừng theo.\n"
                 "Tìm kỹ: như trên nhưng xét MỌI trang (không cắt bớt file;\n"
-                "chậm nhất khi file KHÔNG mật)."
+                "chậm nhất khi file KHÔNG mật).\n"
+                "Tìm tiếp: tận dụng lượt quét 10 trang đầu (hoặc trang đầu)\n"
+                "trước đây của CHÍNH thư mục này — chỉ quét phần trang còn\n"
+                "lại của những file còn trang chưa xét; file đã xong hoặc đã\n"
+                "có kết luận mật được bỏ qua. Cần bật \"Tận dụng kết quả đã\n"
+                "quét\"."
             )
         )
         status_row.addWidget(self.mode_combo)
@@ -4368,15 +4624,21 @@ class SecretFileScanScreen(ScreenContent):
         """Map key combo → (mode_key, first_page_only, page_limit).
 
         Hàm thuần để test:
-        - "fast"       → ("fast", True, 0)   : Tìm nhanh, trang đầu.
-        - "thorough10" → ("thorough10", False, 10) : Tìm kỹ 10 trang đầu.
-        - "thorough"   → ("thorough", False, 0) : Tìm kỹ mọi trang.
+        - "fast"          → ("fast", True, 0)   : Tìm nhanh, trang đầu.
+        - "thorough10"    → ("thorough10", False, 10) : Tìm kỹ 10 trang đầu.
+        - "thorough"      → ("thorough", False, 0) : Tìm kỹ mọi trang.
+        - "thorough_cont" → ("thorough_cont", False, 0) : Tìm tiếp — quét
+          phần trang còn lại của các file đã quét cửa sổ trước đây; nguồn kế
+          thừa và cửa sổ trang suy theo TỪNG file trong worker
+          (CONT_SOURCE_WINDOWS), không phải hằng số chạy-level.
         Key lạ/rỗng → rơi về "fast" (chế độ mặc định, nhẹ nhất).
         """
         if key == "thorough10":
             return "thorough10", False, 10
         if key == "thorough":
             return "thorough", False, 0
+        if key == "thorough_cont":
+            return "thorough_cont", False, 0
         return "fast", True, 0
 
     def _scan_mode(self) -> tuple[str, bool, int]:
@@ -4517,10 +4779,54 @@ class SecretFileScanScreen(ScreenContent):
             mode_key = "fast" if first_page_only else "thorough"
         try:
             prog = ssp.SecretScanProgress.load(folder, mode_key)
+        except ssp.JournalReadError as exc:
+            # B1-review: journal TỒN TẠI nhưng không đọc được — KHÔNG được
+            # rơi vào RESTART ghi đè tiến độ; dừng rõ ràng cho người dùng.
+            QMessageBox.information(
+                self,
+                "Không đọc được lịch sử quét",
+                f"Journal của thư mục này đang không đọc được ({exc}).\n"
+                "Không thể tiếp tục hay quét lại an toàn lúc này — vui lòng\n"
+                "kiểm tra ổ đĩa/quyền truy cập rồi thử lại.",
+            )
+            return None
         except Exception:
             prog = None
+        if prog is not None and getattr(prog, "foreign", False):
+            # R3-review: journal đang thuộc writer khác — KHÔNG được tiếp
+            # tục (double-write) cũng KHÔNG được restart (truncate journal
+            # của người khác). Từ bỏ rõ ràng.
+            prog.close()
+            QMessageBox.information(
+                self,
+                "Thư mục đang được quét",
+                "Lượt quét của thư mục này đang được mở bởi một tiến trình\n"
+                "ScanIndex khác — không thể tiếp tục hay quét lại lúc này.\n"
+                "Vui lòng đóng tiến trình đó rồi thử lại.",
+            )
+            return None
         if prog is None:
             return ResumeDecision(ResumeDecision.RESTART)
+        if getattr(prog, "poisoned", False) and not getattr(prog, "foreign", False):
+            # B3-review: journal bị chặn ghi (repair/migration chưa xong) —
+            # thử recovery từ RAM trước; không phục hồi được thì chặn rõ ràng
+            # thay vì mở lượt mới lên journal chưa sửa an toàn.
+            if prog.recover_writer():
+                self.log_message.emit(
+                    "Journal đã được phục hồi (rebuild snapshot từ RAM).",
+                    "info",
+                )
+            else:
+                prog.close()
+                QMessageBox.information(
+                    self,
+                    "Journal bị chặn ghi",
+                    "Journal của thư mục này đang ở trạng thái chưa sửa an "
+                    "toàn (lỗi đọc/ghi trước đó) và không phục hồi được.\n"
+                    "Không thể tiếp tục hay quét lại lúc này — dữ liệu cũ "
+                    "vẫn được giữ nguyên trên đĩa.",
+                )
+                return None
         done_count, error_count, skip_count, found = prog.stats()
         if (done_count == 0 and error_count == 0 and skip_count == 0 and found == 0
                 and not prog.needs_continue()):
@@ -4576,7 +4882,13 @@ class SecretFileScanScreen(ScreenContent):
                     )
                 return ResumeDecision(ResumeDecision.RESUME, prog=prog)
             if clicked is btn_restart:
-                return ResumeDecision(ResumeDecision.RESTART)
+                # Người dùng BẬM "Quét lại từ đầu" — bắt buộc quét thật toàn
+                # bộ (restart_full), kể cả trong Tìm tiếp. R3-review: nhả
+                # khóa owner trước khi worker create() đè journal.
+                prog.close()
+                return ResumeDecision(
+                    ResumeDecision.RESTART, restart_full=True
+                )
             return None
 
         if kind == "legacy3":
@@ -4606,7 +4918,10 @@ class SecretFileScanScreen(ScreenContent):
             box.exec()
             clicked = box.clickedButton()
             if clicked is btn_restart:
-                return ResumeDecision(ResumeDecision.RESTART)
+                prog.close()  # R3-review: nhả khóa owner trước khi create()
+                return ResumeDecision(
+                    ResumeDecision.RESTART, restart_full=True
+                )
             if clicked is btn_resume:
                 return ResumeDecision(ResumeDecision.RESUME, prog=prog)
             if clicked is btn_rescan:
@@ -4616,8 +4931,18 @@ class SecretFileScanScreen(ScreenContent):
             return None
 
         box.setWindowTitle("Tiếp tục quét?")
+        # P2-review vòng 3: lượt trước yêu cầu "Quét lại từ đầu" (rf=1 trong
+        # journal) — chính sách giữ nguyên khi resume, nói rõ cho người dùng.
+        policy_note = (
+            "\n\nLượt này đang ở chế độ QUÉT THẬT TOÀN BỘ (từ yêu cầu\n"
+            "\"Quét lại từ đầu\" trước đó): Tiếp tục sẽ quét thật phần còn\n"
+            "lại, không dùng cache/cửa sổ cũ."
+            if getattr(prog, "restart_full", False)
+            else ""
+        )
         box.setText(
             stats_text
+            + policy_note
             + "\n\nTiếp tục từ nơi dừng không?\n"
             "Chọn \"Quét lại từ đầu\" để quét lại toàn bộ."
         )
@@ -4633,7 +4958,10 @@ class SecretFileScanScreen(ScreenContent):
         if clicked is btn_continue:
             return ResumeDecision(ResumeDecision.RESUME, prog=prog)
         if clicked is btn_restart:
-            return ResumeDecision(ResumeDecision.RESTART)
+            prog.close()  # R3-review: nhả khóa owner trước khi create()
+            return ResumeDecision(ResumeDecision.RESTART, restart_full=True)
+        # Hủy: nhả khóa owner — lượt sau load lại bình thường.
+        prog.close()
         return None
 
     def _stop_clicked(self) -> None:
@@ -4664,31 +4992,120 @@ class SecretFileScanScreen(ScreenContent):
         # _refresh_action_buttons; xem trước cũng cho phép.
         self._refresh_action_buttons()
 
-    def _run_worker(
+    def _run_worker(self, folder: str, first_page_only: bool,
+                    decision: "ResumeDecision | None" = None,
+                    mode_key: str | None = None, page_limit: int = 0) -> None:
+        """Wrapper vòng đời (R1-review; C1-review): context RIÊNG theo lượt
+        — cờ finished + tài nguyên là biến CỤC BỘ của wrapper invocation,
+        không còn là field của màn hình (field chung từng bị lượt cũ ghi đè
+        cờ của lượt mới khi bàn giao → lượt mới kẹt busy). Giải phóng tham
+        chiếu lớn (registry/progress) trên MỌI đường thoát (C2-review)."""
+        run_ctx = {
+            "finished_emitted": False,
+            "res": {"work_root": None, "prog": None, "registry": None},
+        }
+        try:
+            self._run_worker_impl(
+                folder, first_page_only, decision, mode_key, page_limit,
+                run_ctx,
+            )
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "lượt quét file mật lỗi ngoài dự kiến (pha chuẩn bị/vòng đời)"
+            )
+            resources = run_ctx["res"] or {}
+            prog = resources.get("prog")
+            registry = resources.get("registry")
+            if prog is not None:
+                try:
+                    prog.close()
+                except Exception:
+                    pass
+            if registry is not None:
+                try:
+                    registry.close()
+                except Exception:
+                    pass
+            if not run_ctx["finished_emitted"]:
+                from scanindex.infra.version import get_version as _get_version
+
+                self._scan_finished.emit({
+                    "total": 0, "scanned": 0, "skipped": 0,
+                    "cache_skipped": 0, "carried": 0, "cont_skipped": 0,
+                    "completed_files": 0, "junk": 0, "failures": 1,
+                    "rescan_pending": 0, "metadata_pending": 0,
+                    "durability_confirmed": False, "cancelled": False,
+                    "producer_stopped": False,
+                    "stop_reason": (
+                        "Lỗi ngoài dự kiến khi chuẩn bị lượt quét — xem log"
+                    ),
+                    "work_root": resources.get("work_root"),
+                    "app_version": _get_version(),
+                    "updated": 0, "kept_old": 0,
+                    "folder": folder,
+                    "started": time.strftime("%d/%m/%Y %H:%M:%S"),
+                    "mode": mode_key or (
+                        "fast" if first_page_only else "thorough"
+                    ),
+                })
+            run_ctx["res"] = None  # C2: giải phóng cả trên nhánh lỗi
+
+    def _run_worker_impl(
         self,
         folder: str,
         first_page_only: bool,
         decision: "ResumeDecision | None" = None,
         mode_key: str | None = None,
         page_limit: int = 0,
+        run_ctx: dict | None = None,
     ) -> None:
+        if run_ctx is None:
+            run_ctx = {
+                "finished_emitted": False,
+                "res": {"work_root": None, "prog": None, "registry": None},
+            }
         from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 
         started = time.strftime("%Y%m%d_%H%M%S")
         started_display = time.strftime("%d/%m/%Y %H:%M:%S")
         work_root = os.path.join(get_base_dir(), "temp", f"secret_scan_{started}")
         os.makedirs(work_root, exist_ok=True)
+        # R1-review: đăng ký tài nguyên để wrapper dọn khi ngoại lệ xảy ra
+        # TRƯỚC try/finally chính (handle mở sẽ chặn "Xóa lịch sử" + khóa).
+        run_ctx["res"]["work_root"] = work_root
         if mode_key is None:
             mode_key = "fast" if first_page_only else "thorough"
         from scanindex.infra.version import get_version
 
         app_version = get_version()
         restart = decision is None or decision.mode == ResumeDecision.RESTART
+        # P2-review: RESTART do NGƯỜI DÙNG bấm "Quét lại từ đầu" — với Tìm
+        # tiếp phải quét thật toàn bộ (không cache, không kế thừa cửa sổ),
+        # đúng lời hứa hộp thoại. RESTART tự động (chưa có journal) thì
+        # KHÔNG — đó là lượt mới bình thường, lịch sử vẫn là nguồn chế độ.
+        decision_restart_full = (
+            restart and decision is not None
+            and bool(getattr(decision, "restart_full", False))
+        )
         resume_like = not restart
-        prog = (
-            decision.prog
-            if decision is not None and decision.prog is not None
-            else ssp.SecretScanProgress.create(folder, mode_key, app_version)
+        if decision_restart_full:
+            # Chính sách ghi BỀN VỮNG vào header journal (rf=1) — dừng rồi
+            # resume vẫn giữ đúng yêu cầu người dùng (P2-review vòng 3).
+            prog = ssp.SecretScanProgress.create(
+                folder, mode_key, app_version, restart_full=True
+            )
+        else:
+            prog = (
+                decision.prog
+                if decision is not None and decision.prog is not None
+                else ssp.SecretScanProgress.create(folder, mode_key, app_version)
+            )
+        # R1-review: đăng ký để wrapper dọn handle khi lỗi trước try chính.
+        run_ctx["res"]["prog"] = prog
+        # Chính sách sống qua resume: RESTART mới của người dùng HOẶC rf=1
+        # trong journal (lượt trước yêu cầu quét thật, dừng giữa chừng).
+        restart_full = decision_restart_full or bool(
+            getattr(prog, "restart_full", False)
         )
 
         files = list(_iter_supported_files(folder))
@@ -4718,9 +5135,12 @@ class SecretFileScanScreen(ScreenContent):
         needs_upgrade = resume_like and (
             prog.app_version != app_version or bool(prog.migration)
         )
+        cont_mode = mode_key == "thorough_cont"
         registry = (
             ssp.FileRegistry.load() if (use_history or needs_upgrade) else None
         )
+        # R1-review: đăng ký để wrapper dọn handle khi lỗi trước try chính.
+        run_ctx["res"]["registry"] = registry
         if registry is not None and getattr(registry, "readonly", False):
             # D0: khóa single-writer registry thuộc tiến trình khác → chạy
             # KHÔNG cache (không ghi, không tra) thay vì hai tiến trình cùng
@@ -4732,10 +5152,94 @@ class SecretFileScanScreen(ScreenContent):
             )
             registry.close()
             registry = None
-        use_cache = use_history and not restart
+        use_cache = use_history and not restart and not restart_full
+        if cont_mode and use_history and not restart_full:
+            # Review P2: journal cont bị DISCARD sau mỗi lượt hoàn tất nên
+            # lượt mới luôn không có journal → rơi vào nhánh "restart". Nếu
+            # tắt cache theo restart, cache "thorough" vừa tạo ở lượt trước
+            # sẽ bị bỏ qua và phần trang còn lại bị OCR LẠI vô ích (hai lượt
+            # liên tiếp đều quét cửa sổ). Với Tìm tiếp, "restart" TỰ ĐỘNG
+            # (chưa có journal) chỉ nghĩa bắt đầu lượt mới — lịch sử
+            # thorough/thorough10 vẫn là NGUỒN của chế độ và cache "thorough"
+            # phải được tra. Riêng restart_full (người dùng bấm "Quét lại từ
+            # đầu", bền qua resume) thì KHÔNG force — quét thật toàn bộ.
+            use_cache = True
+        if restart_full:
+            self.log_message.emit(
+                "Quét lại từ đầu (giữ chính sách xuyên resume): bỏ cache và "
+                "cửa sổ kế thừa cho TOÀN LƯỢT — quét thật mọi trang của mọi "
+                "file còn lại.",
+                "info",
+            )
         if registry is None:
             self.log_message.emit("Lịch sử quét: TẮT — không tái dùng kết quả cũ", "info")
+            if cont_mode:
+                self.log_message.emit(
+                    "Tìm tiếp cần lịch sử quét để biết phần trang đã quét — "
+                    "lượt này sẽ quét TOÀN BỘ mọi file. Bật \"Tận dụng kết "
+                    "quả đã quét\" để chạy đúng tính năng Tìm tiếp.",
+                    "err",
+                )
         cache_skipped = [0]
+        # Tìm tiếp: file lần trước ĐÃ có dòng mật → giữ nguyên kết luận
+        # (carry); file sạch trong cửa sổ cũ và hết trang → bỏ qua.
+        carried = [0]
+        cont_skipped = [0]
+        # Tìm tiếp: MỌI kết quả quét thật của lượt (window/full/KIE-only)
+        # đều phủ kín trang của file (phần đầu kế thừa + phần sau quét mới)
+        # → ghi registry dưới mode "thorough" để lượt "Tìm kỹ (mọi trang)"
+        # sau đó tái dùng được.
+        cont_registry_mode = "thorough" if cont_mode else None
+
+        # ── Review P1 (resume dùng chung): file done/skip trong journal nhưng
+        # ĐÃ ĐỔI sau khi quét xong (trước khi lượt dừng) bị kế thừa oan.
+        # Nguồn mốc đối chiếu, theo thứ tự:
+        #   1. fp LƯU TRONG JOURNAL lúc commit (record_file/commit_replace_file
+        #      kèm "fp") — áp dụng cho MỌI nhánh kể cả carry/skip của Tìm tiếp
+        #      và khi lịch sử (registry) TẮT. Journal là sổ việc chính.
+        #   2. fallback registry (khi journal bản cũ chưa có fp): entry tồn tại
+        #      mà fingerprint lệch là bằng chứng file đổi. Entry thiếu → giữ
+        #      niềm tin journal (không có mốc so thì không quét lại hàng loạt).
+        # File đổi được xếp vào PHA REPLACE (xem changed_tasks): quét thật và
+        # THAY HÀNG THEO FILE — phiên bản mới sạch thì dòng mật cũ phải rớt
+        # khỏi bảng/Excel (không đi qua nhánh thêm dòng).
+        requeued_changed: list[tuple[int, str]] = []
+        if resume_like:
+            resume_lookup_mode = "thorough" if cont_mode else mode_key
+            registry_usable = registry is not None and not registry.readonly
+            for rel_done in sorted(prog.done_files()):
+                hit_done = enum_by_norm.get(
+                    _norm(os.path.join(folder, rel_done))
+                )
+                if hit_done is None:
+                    continue  # file không còn trên đĩa — bỏ qua như cũ
+                try:
+                    st_done = os.stat(hit_done[1])
+                except OSError:
+                    continue  # không chứng minh được file đổi → giữ done
+                disk_fp = (st_done.st_size, st_done.st_mtime)
+                journal_fp = prog.done_fingerprint(rel_done)
+                if journal_fp is not None:
+                    if tuple(journal_fp) == disk_fp:
+                        continue  # khớp mốc journal — done hợp lệ
+                elif registry_usable:
+                    if not registry.has_entry(hit_done[1], resume_lookup_mode):
+                        continue  # không có mốc registry để so — tin journal
+                    if registry.lookup_fingerprint(
+                        hit_done[1], disk_fp[0], disk_fp[1], resume_lookup_mode,
+                    ) is not None:
+                        continue  # fingerprint khớp — done hợp lệ
+                else:
+                    continue  # không có mốc nào để so — giữ done như cũ
+                requeued_changed.append(hit_done)
+            if requeued_changed:
+                skipped = max(0, skipped - len(requeued_changed))
+                self.log_message.emit(
+                    f"Resume: {len(requeued_changed)} file đã quét nhưng bị "
+                    "đổi sau đó — quét lại và THAY kết quả cũ (dòng mật của "
+                    "phiên bản cũ rớt khỏi bảng nếu phiên bản mới sạch).",
+                    "info",
+                )
 
         # ── Migration journal bản cũ → version mới (lựa chọn 2/3) ─────────
         # Trình tự bền vững (review mục 4): lưu ý định → nâng registry (chạy
@@ -4805,7 +5309,35 @@ class SecretFileScanScreen(ScreenContent):
                 stat_failed: list[str] = []
                 record_failed: list[str] = []
                 bump_paths: list[str] = []
+                # Review P1: file đã đổi (đã xếp lại hàng quét bên trên)
+                # KHÔNG được kế thừa/đóng dấu version mới — kết quả cũ mô tả
+                # phiên bản file khác; nếu đóng dấu nhầm, lượt sau sẽ trúng
+                # cache với nội dung chưa hề được quét.
+                changed_rels = {
+                    os.path.relpath(p, folder) for _, p in requeued_changed
+                }
+                changed_normcases = {
+                    os.path.normcase(r) for r in changed_rels
+                }
+                # Review P2 (vòng 5): cùng quy tắc "đủ điều kiện cache" với
+                # nhánh đồng bộ — file CÒN nghĩa vụ quét lại/KIE có kết luận
+                # TẠM trong journal, kế thừa hay đóng dấu version cho entry
+                # tạm đều đưa kết quả tạm lên cache phiên bản mới (lượt quét
+                # thư mục cha sau đó hit cache, bỏ qua cả bộ quét/KIE). Sau
+                # khi quét lại, commit thường tự ghi entry final.
+                kie_pending_mig = prog.kie_spool_pending()
                 for rel in sorted(prog.ok_files()):
+                    if (
+                        rel in changed_rels
+                        or os.path.normcase(rel) in changed_normcases
+                    ):
+                        continue
+                    if (
+                        rel in prog.rescan_pending
+                        or os.path.normcase(rel) in prog.rescan_pending
+                        or rel in kie_pending_mig
+                    ):
+                        continue
                     path = os.path.join(folder, rel)
                     bump_paths.append(path)
                     if registry is not None and not registry.has_entry(
@@ -4874,6 +5406,91 @@ class SecretFileScanScreen(ScreenContent):
                         "info",
                     )
 
+        # ── Review P1 (vòng 3): ĐỒNG BỘ registry từ journal khi resume ────
+        # commit ghi journal TRƯỚC rồi mới ghi registry — crash giữa hai bước
+        # để lại journal có kết luận MỚI nhưng registry còn kết luận CŨ; sau
+        # khi resume hoàn tất + journal bị dọn, lượt kế tiếp trúng cache cũ →
+        # MẤT kết luận mật. Đối chiếu từng file done (có fp journal) với
+        # entry registry của mode commit: thiếu entry / lệch fingerprint /
+        # lệch version / lệch kết luận → ghi lại từ journal (journal là kết
+        # luận mới nhất của nội dung hiện tại — recheck đã loại file đổi).
+        # Chạy TRƯỚC các pha quét và trước khi journal được phép dọn.
+        sync_failed = [0]
+        if resume_like and registry is not None and not registry.readonly:
+            sync_mode = cont_registry_mode or mode_key
+            requeued_norms_sync = {_norm(p) for _, p in requeued_changed}
+            # P2-review vòng 4: kết quả CHƯA HOÀN TẤT (còn nghĩa vụ quét lại
+            # — metadata KIE chưa áp, commit không cache-final — hoặc còn job
+            # KIE chờ) KHÔNG được đưa vào cache: cache thorough phải chỉ chứa
+            # kết luận final, nếu không lượt sau (vd quét thư mục cha) sẽ lấy
+            # kết quả tạm bỏ qua cả bộ quét/KIE. rescan_pending + kie_spool
+            # pending là trạng thái "chưa đủ điều kiện cache" ĐÃ LƯU BỀN
+            # trong journal (P1-07/P2.5/P2-H ghi cả hai nhánh không-final) —
+            # đối chiếu theo đó thay vì suy từ matches.
+            kie_pending_sync = prog.kie_spool_pending()
+            synced_reg = 0
+            for rel_done in sorted(prog.ok_files()):
+                j_fp = prog.done_fingerprint(rel_done)
+                if j_fp is None:
+                    continue  # không có mốc trong journal — không đối chiếu
+                abs_done = _norm(os.path.join(folder, rel_done))
+                if abs_done in requeued_norms_sync:
+                    continue  # file đã đổi → sắp quét lại, sẽ tự ghi mới
+                if (
+                    rel_done in prog.rescan_pending
+                    or os.path.normcase(rel_done) in prog.rescan_pending
+                    or rel_done in kie_pending_sync
+                ):
+                    continue  # kết quả tạm — không được đưa vào cache
+                entry = registry.entry_raw(abs_done, sync_mode)
+                j_matches = prog.matches_for_file(abs_done)
+                if entry is None:
+                    need_sync = True
+                else:
+                    e_fp = (entry[0], entry[1])
+                    need_sync = (
+                        e_fp != tuple(j_fp)
+                        or entry[2] != app_version
+                        or not _journal_matches_equal(entry[3], j_matches)
+                    )
+                if not need_sync:
+                    continue
+                try:
+                    registry.record(
+                        abs_done,
+                        int(j_fp[0]),
+                        float(j_fp[1]),
+                        sync_mode,
+                        app_version,
+                        j_matches,
+                        status=_derive_status_from_matches(j_matches),
+                    )
+                    synced_reg += 1
+                except Exception:
+                    # P1-review vòng 4: lỗi đồng bộ KHÔNG được nuốt kèm dọn
+                    # journal — đánh dấu lượt CHƯA hoàn tất (giữ journal) để
+                    # lượt resume kế tiếp đối chiếu lại; trước khi registry
+                    # ghi thành công và được fsync thì cache cũ phải bị coi
+                    # là không tin.
+                    sync_failed[0] += 1
+                    logging.getLogger(__name__).exception(
+                        "đồng bộ registry từ journal lỗi (%s)", rel_done
+                    )
+            if synced_reg:
+                self.log_message.emit(
+                    f"Đồng bộ {synced_reg} kết luận từ journal sang registry "
+                    "(lượt trước ghi journal xong nhưng chưa kịp ghi "
+                    "registry) — cache không còn kết luận cũ gây nhầm.",
+                    "info",
+                )
+            if sync_failed[0]:
+                self.log_message.emit(
+                    f"Đồng bộ registry LỖI với {sync_failed[0]} file — giữ "
+                    "journal, lượt quét CHƯA hoàn tất; lượt tiếp theo sẽ "
+                    "đối chiếu lại trước khi tin cache.",
+                    "err",
+                )
+
         # ── Hàng đợi: pha quét lại file mật (nếu có) rồi pha pending ──────
         # Một file chỉ có MỘT task (R6): file nằm cả trong rescan lẫn pending
         # (trạng thái err) thì chỉ giữ nhiệm vụ quét lại.
@@ -4888,6 +5505,14 @@ class SecretFileScanScreen(ScreenContent):
         rescan_found = {n for n in rescan_norms if n in enum_by_norm}
         pending = [
             task for task in pending if _norm(task[1]) not in rescan_found
+        ]
+        # Review P2: file ĐỔI (requeued_changed) chạy qua PHA REPLACE riêng —
+        # kết quả mới THAY HÀNG THEO FILE kể cả khi rỗng (phiên bản mới sạch
+        # → dòng mật cũ rớt khỏi bảng/Excel). File nằm sẵn trong tập quét lại
+        # (rescan) thì chỉ giữ nhiệm vụ rescan — một file MỘT task (R6).
+        changed_tasks: list[tuple[int, str]] = [
+            task for task in requeued_changed
+            if _norm(task[1]) not in rescan_found
         ]
         if rescan_norms:
             # Ghi lại tập chờ quét lại dạng CHUẨN (rel đúng tên file thật,
@@ -4919,6 +5544,10 @@ class SecretFileScanScreen(ScreenContent):
         for _task_idx, _task_path in rescan_tasks:
             if os.path.relpath(_task_path, folder) not in _done_rels:
                 counted_norms.add(_norm(_task_path))
+        # File đổi (pha REPLACE) luôn được tính tiến độ — chúng nằm trong
+        # done set của journal nên rule phía trên loại; thêm lại tường minh.
+        for _task_idx, _task_path in changed_tasks:
+            counted_norms.add(_norm(_task_path))
         self._progress_changed.emit(folder_done[0], max(1, progress_total))
         if resume_like:
             self.log_message.emit(
@@ -4927,6 +5556,11 @@ class SecretFileScanScreen(ScreenContent):
                 + (
                     f", quét lại {len(rescan_tasks)} file mật cũ"
                     if rescan_tasks
+                    else ""
+                )
+                + (
+                    f", quét lại {len(changed_tasks)} file đã đổi sau khi quét"
+                    if changed_tasks
                     else ""
                 )
                 + f" (tổng thư mục {total} file)",
@@ -4940,6 +5574,14 @@ class SecretFileScanScreen(ScreenContent):
                 self.log_message.emit(
                     "Quét lại từ đầu: bỏ qua cache cho toàn lượt", "info"
                 )
+        if cont_mode:
+            self.log_message.emit(
+                "Tìm tiếp: đối chiếu từng file với kết quả quét 10 trang "
+                "đầu/trang đầu đã lưu (theo dấu vết file trên đĩa) — chỉ "
+                "quét phần trang còn lại; file đã kết luận mật hoặc không "
+                "còn trang nào chưa xét được bỏ qua.",
+                "info",
+            )
 
         # File-level parallelism: each worker thread processes one file. The
         # OCR pool (when used inside _process_pdf_per_page) is a shared global,
@@ -4973,6 +5615,10 @@ class SecretFileScanScreen(ScreenContent):
         run_gate_lock = threading.Lock()
         producer_stop = threading.Event()
         producer_stop_reason = [""]
+        # R1b/R1-review: lỗi ngoài dự kiến của task và của pha chính — cả
+        # hai đều phải làm lượt CHƯA hoàn tất (giữ journal) thay vì bỏ qua.
+        task_error = [""]
+        unexpected_error = [""]
 
         def request_producer_stop(reason: str) -> None:
             with progress_lock:
@@ -5011,7 +5657,8 @@ class SecretFileScanScreen(ScreenContent):
                             file_log, scan_stat: tuple | None = None,
                             source_unstable: bool = False,
                             do_emit: bool = True,
-                            on_emitted=None) -> None:
+                            on_emitted=None,
+                            registry_mode: str | None = None) -> None:
             """PUBLISH kết quả MỘT file: phát hàng UI + ghi journal/registry.
 
             R2-02: journal ghi theo ĐỊNH DANH file (`commit_replace_file` cho
@@ -5064,8 +5711,24 @@ class SecretFileScanScreen(ScreenContent):
                     on_emitted()
             with state_lock:
                 # R2-02: MỘT thao tác journal theo định danh file — replay
-                # idempotent, retry không append trùng matches.
-                prog.commit_replace_file(rel, abs_norm, match_dicts)
+                # idempotent, retry không append trùng matches. fp = fingerprint
+                # nội dung vừa quét (chụp trước khi đọc nguồn) — resume dùng
+                # requeue file đã đổi (review P1); thiếu stat → không có mốc.
+                # P1-review vòng 5: kết quả + fp + TẬP nghĩa vụ quét lại sau
+                # commit nằm trong CÙNG dòng rpf — trước đây rs được append
+                # riêng sau rpf, crash giữa hai lần append làm MẤT nghĩa vụ
+                # KIE/quét lại (kết quả tạm được resume đưa vào cache như
+                # kết luận cuối).
+                new_pending: list[str] | None = None
+                if rescan_rel is not None:
+                    new_pending = sorted(
+                        set(prog.rescan_pending) | {rescan_rel}
+                    )
+                prog.commit_replace_file(
+                    rel, abs_norm, match_dicts,
+                    fp=tuple(scan_stat) if scan_stat is not None else None,
+                    rescan_pending=new_pending,
+                )
                 # R3-01: lỗi registry record KHÔNG được nuốt — stat lỗi và
                 # persist lỗi phải tách nhau; record lỗi phải đi LÊN cơ chế
                 # commit retry/failure (entry ở lại / file đếm lỗi), không
@@ -5076,13 +5739,17 @@ class SecretFileScanScreen(ScreenContent):
                     # (scan_stat chụp TRƯỚC khi đọc nguồn) — stat lại ở đây
                     # sẽ gắn kết quả của nguồn cũ cho phiên bản mới (cache
                     # hit cho nội dung chưa hề quét).
+                    # Tìm tiếp (registry_mode="thorough"): kết quả Tìm tiếp
+                    # phủ TOÀN BỘ trang của file (phần đầu kế thừa + phần
+                    # sau quét mới) nên ghi dưới mode "thorough" — lượt "Tìm
+                    # kỹ (mọi trang)" sau đó hit cache luôn, không OCR lại.
                     if scan_stat is not None:
                         try:
                             registry.record(
                                 path,
                                 scan_stat[0],
                                 scan_stat[1],
-                                mode_key,
+                                registry_mode or mode_key,
                                 app_version,
                                 match_dicts,
                                 status=artifact_status,
@@ -5094,17 +5761,15 @@ class SecretFileScanScreen(ScreenContent):
                         # danh tính phiên bản: không cache, giữ nghĩa vụ quét
                         # lại (fail-closed, hi hữu: stat hỏng ngay đầu lượt).
                         rescan_rel = rescan_rel or rel
-                if rescan_rel is not None or registry_error is not None:
-                    # P1-D: commit_replace_file vừa XÓA rel khỏi tập quét
-                    # lại — metadata chưa hoàn tất thì nghĩa vụ retry phải
-                    # được THÊM LẠI, không phụ thuộc thao tác thay matches.
-                    pending_rescan = {rel} if registry_error is not None else set()
-                    if rescan_rel is not None:
-                        pending_rescan.add(rescan_rel)
-                    prog.set_rescan_pending(
-                        sorted(set(prog.rescan_pending) | pending_rescan)
-                    )
                 if registry_error is not None:
+                    # Nghĩa vụ retry cho registry_error được ĐẨY NGAY TRONG
+                    # dòng rpf phía trên (rescan_rel đã có rel khi
+                    # cache_final=False; trường hợp cache_final=True mà
+                    # record lỗi thì bổ sung ở đây — set_rescan_pending
+                    # replace-whole-set idempotent).
+                    prog.set_rescan_pending(
+                        sorted(set(prog.rescan_pending) | {rel})
+                    )
                     raise _ArtifactPersistError(
                         f"registry record lỗi ({registry_error}) — kết quả "
                         f"chưa bền vững, file quay lại cơ chế retry"
@@ -5136,9 +5801,12 @@ class SecretFileScanScreen(ScreenContent):
             def _prepare_spool_for_file(canon_path: str) -> dict | None:
                 # D2: copy canonical vào spool bền TRƯỚC khi submit job
                 # (fp nguồn chụp tại đây — closure đọc pre_stat đã tính).
+                # page_offset: cửa sổ Tìm tiếp bắt đầu từ trang nào của file
+                # gốc — resume KIE-only quy đổi ngược ordinal được.
                 info = _kie_spool_prepare(canon_path, rel, mode_key, run_id)
                 if info is not None:
                     info["fp"] = list(pre_stat or [])
+                    info["page_offset"] = int(window_offset or 0)
                 return info
 
             def _kie_spool_commit(info: dict) -> None:
@@ -5199,6 +5867,9 @@ class SecretFileScanScreen(ScreenContent):
                     artifact_status=str(
                         info.get("status") or "confirmed_positive"
                     ),
+                    # Tìm tiếp: matches lưu trong spool đã rebase về số trang
+                    # gốc; canonical spool giữ ordinal cửa sổ → quy đổi ngược.
+                    ordinal_offset=int(info.get("page_offset") or 0),
                 )
                 if state is None:
                     return None, "deferred không nhận job (không trang cần?)"
@@ -5214,6 +5885,9 @@ class SecretFileScanScreen(ScreenContent):
                     None,
                 )
 
+            # fp của nội dung sắp quét —_None khi chưa stat được; dùng cho
+            # commit journal (resume requeue file đổi) và nhánh skip sớm.
+            pre_stat: tuple[int, float] | None = None
             try:
                 # File bị xóa giữa chừng (xóa ngay trong lúc quét): ghi
                 # "skip" thay vì để OCR báo lỗi rồi mỗi lượt resume lại
@@ -5226,6 +5900,10 @@ class SecretFileScanScreen(ScreenContent):
                 # dấu version mới sẽ trúng cache — bắt buộc quét thật).
                 cached_dicts: list[dict] | None = None
                 cached_status: str = "clean"
+                # Tìm tiếp tra kết quả ĐÃ PHỦ KÍN dưới mode "thorough" (file
+                # được Tìm tiếp hoàn tất / từng quét Tìm kỹ mọi trang) thay
+                # vì mode của lượt đang chạy.
+                cache_lookup_mode = "thorough" if cont_mode else mode_key
                 if use_cache and not replace and registry is not None:
                     try:
                         st = os.stat(path)
@@ -5233,7 +5911,7 @@ class SecretFileScanScreen(ScreenContent):
                             path,
                             st.st_size,
                             st.st_mtime,
-                            mode_key,
+                            cache_lookup_mode,
                             app_version,
                         )
                         if hit is not None:
@@ -5264,13 +5942,112 @@ class SecretFileScanScreen(ScreenContent):
                         except (TypeError, ValueError):
                             continue
                     with state_lock:
-                        prog.record_file(rel, "ok")
-                        prog.record_matches(fixed_dicts)
+                        # Review P1: MỘT dòng rpf nguyên vẹn (file ok + thay
+                        # toàn bộ matches) — cặp record_file + record_matches
+                        # trước đây để khe hở crash: journal dừng giữa hai
+                        # dòng thì resume coi file đã xong NHƯNG mất dòng
+                        # mật (registry còn nhưng không bao giờ được phát
+                        # lại vì file không nằm trong pending nữa).
+                        # fp: mốc nội dung đã quét — resume bắt file đổi.
+                        prog.commit_replace_file(
+                            rel, ssp._norm_path(path), fixed_dicts,
+                            fp=(st.st_size, st.st_mtime),
+                        )
                         cache_skipped[0] += 1
                     self._status_changed.emit(
                         f"Đã quét trước đây, bỏ qua: {rel}"
                     )
                     return
+
+                # ── Tìm tiếp (thorough_cont): phân loại theo lịch sử registry
+                # (fingerprint size + mtime, BẤ QUẢ version — kế thừa cả kết
+                # quả quét bằng bản cũ). Ưu tiên nguồn phủ rộng nhất theo
+                # CONT_SOURCE_WINDOWS: thorough10 → fast.
+                #   - carry : lần trước đã có dòng mật → bỏ qua, mang dòng cũ.
+                #   - skip  : sạch trong cửa sổ cũ, hết trang → bỏ qua.
+                #   - window: sạch trong cửa sổ cũ, còn trang → quét tiếp từ
+                #     trang window_offset+1 (scan_kwargs["page_start"]).
+                #   - full  : không có nguồn hợp lệ → quét toàn bộ bên dưới.
+                window_offset = 0
+                cont_fp: tuple[int, float] | None = None
+                if (
+                    cont_mode
+                    and not restart_full
+                    and cached_dicts is None
+                    and registry is not None
+                    and not replace
+                    and not kie_only
+                ):
+                    try:
+                        st0 = os.stat(path)
+                        size0, mtime0 = st0.st_size, st0.st_mtime
+                    except OSError:
+                        size0 = mtime0 = -1
+                    if size0 >= 0:
+                        cont_fp = (size0, mtime0)
+                        word_doc = (
+                            os.path.splitext(path)[1].lower()
+                            in {".doc", ".docx"}
+                        )
+                        kind, old_dicts, old_status, window_offset = (
+                            _continue_classify(
+                                registry,
+                                path,
+                                size0,
+                                mtime0,
+                                -1 if word_doc else _pdf_page_count(path),
+                                word_doc,
+                            )
+                        )
+                        if kind == "carry":
+                            fixed_dicts = []
+                            for match_dict in old_dicts:
+                                fixed = dict(match_dict)
+                                fixed["relative_path"] = rel
+                                if old_status == "unconfirmed":
+                                    note = str(fixed.get("note") or "")
+                                    if "chưa xác nhận LightGBM" not in note:
+                                        fixed["note"] = (
+                                            f"{note}; chưa xác nhận "
+                                            "LightGBM — cần xem lại"
+                                            if note
+                                            else "chưa xác nhận LightGBM — "
+                                            "cần xem lại"
+                                        )
+                                fixed_dicts.append(fixed)
+                            for fixed in fixed_dicts:
+                                try:
+                                    self._result_found.emit(
+                                        SecretScanMatch(**fixed)
+                                    )
+                                except (TypeError, ValueError):
+                                    continue
+                            with state_lock:
+                                prog.commit_replace_file(
+                                    rel, ssp._norm_path(path), fixed_dicts,
+                                    fp=cont_fp,
+                                )
+                                carried[0] += 1
+                            self._status_changed.emit(
+                                "Tìm tiếp — đã có kết luận lần trước, "
+                                f"bỏ qua: {rel}"
+                            )
+                            return
+                        if kind == "skip":
+                            with state_lock:
+                                prog.record_file(rel, "ok", fp=cont_fp)
+                                cont_skipped[0] += 1
+                            self._status_changed.emit(
+                                "Tìm tiếp — file không còn trang nào chưa "
+                                f"xét: {rel}"
+                            )
+                            return
+                        if kind == "window":
+                            file_log(
+                                f"Tìm tiếp: bỏ qua {window_offset} trang đã "
+                                "quét trước đây — chỉ quét phần trang còn lại"
+                            )
+                        # kind == "full": rơi xuống quét toàn bộ bên dưới.
 
                 # D2 — resume KIE-only: nghĩa vụ metadata còn spool hợp lệ
                 # → chỉ resubmit KIE (OCR-call = 0). Hết hợp lệ → xóa spool
@@ -5304,21 +6081,37 @@ class SecretFileScanScreen(ScreenContent):
                         getattr(artifact, "status", "clean") or "clean"
                     )
                 else:
-                    # page_limit truyền theo kwargs CHỈ khi chế độ cửa sổ đang
-                    # bật — giữ lời gọi 6 tham số vị trí cũ cho các nhánh còn
-                    # lại (tương thích monkeypatch trong test).
-                    scan_kwargs = (
-                        {"page_limit": page_limit} if page_limit else {}
-                    )
+                    # P2-H: fingerprint chụp TRƯỚC KHI ĐỌC nguồn — so với stat
+                    # sau quét để phát hiện nguồn đổi TRONG lúc quét (kết quả
+                    # trộn phiên bản → không cache).
+                    pre_stat = _stat_fingerprint(path)
+                    # Review P1 (Tìm tiếp): file có thể đổi giữa MỐC chọn cửa
+                    # sổ (fingerprint đối chiếu registry) và MỐC bắt đầu quét
+                    # — lệch thì quét TOÀN BỘ: 10 trang đầu của kết quả cũ
+                    # không còn mô tả file hiện tại, cache "thorough" sẽ gắn
+                    # nhầm kết quả cũ cho phiên bản mới.
+                    if window_offset and cont_fp is not None:
+                        if pre_stat is None or tuple(pre_stat) != cont_fp:
+                            file_log(
+                                "File vừa đổi sau khi chọn cửa sổ Tìm tiếp "
+                                "— quét toàn bộ thay vì bỏ qua trang đã quét"
+                            )
+                            window_offset = 0
+                    # page_limit / page_start truyền theo kwargs CHỈ khi chế
+                    # độ cửa sổ đang bật — giữ lời gọi 6 tham số vị trí cũ
+                    # cho các nhánh còn lại (tương thích monkeypatch trong
+                    # test). Tìm tiếp: page_start = số trang đã quét của
+                    # nguồn kế thừa (thorough10 → 10, fast → 1).
+                    scan_kwargs: dict = {}
+                    if page_limit:
+                        scan_kwargs["page_limit"] = page_limit
+                    if window_offset:
+                        scan_kwargs["page_start"] = window_offset
                     # P2-3: run_id truyền qua thread-local (KHÔNG qua tham số —
                     # giữ tương thích lời gọi/make-poison trong test). D3: kèm
                     # cancel_event cho backpressure KIE hủy được theo Stop.
                     _scan_run_ctx.run_id = run_id
                     _scan_run_ctx.cancel_event = self._cancel_event
-                    # P2-H: fingerprint chụp TRƯỚC KHI ĐỌC nguồn — so với stat
-                    # sau quét để phát hiện nguồn đổi TRONG lúc quét (kết quả
-                    # trộn phiên bản → không cache).
-                    pre_stat = _stat_fingerprint(path)
                     artifact = scan_one_file_for_secret_artifact(
                         path,
                         rel,
@@ -5407,6 +6200,7 @@ class SecretFileScanScreen(ScreenContent):
                                     source_unstable=e["unstable"],
                                     do_emit=not e["ui_done"],
                                     on_emitted=lambda: e.update(ui_done=True),
+                                    registry_mode=cont_registry_mode,
                                 )
                                 # P2-I/R2-05: persist ngay tại mốc — lỗi
                                 # fsync để entry ở lại, drain thử lại.
@@ -5475,7 +6269,8 @@ class SecretFileScanScreen(ScreenContent):
                     return
                 commit_artifact(artifact, rel, path, replace, file_log,
                                 scan_stat=pre_stat,
-                                source_unstable=source_unstable)
+                                source_unstable=source_unstable,
+                                registry_mode=cont_registry_mode)
                 persist_scan_artifact()
                 collect_committed_spool(rel)
                 with progress_lock:
@@ -5487,7 +6282,7 @@ class SecretFileScanScreen(ScreenContent):
                 cancelled[0] = True
             except _ScanSkip as exc:
                 with state_lock:
-                    prog.record_file(rel, "skip", str(exc))
+                    prog.record_file(rel, "skip", str(exc), fp=pre_stat)
                     if replace:
                         # File giờ là rác (0 byte/hỏng): giữ hàng cũ, bỏ khỏi
                         # tập quét lại để không retry vô hạn qua các lượt.
@@ -5607,12 +6402,22 @@ class SecretFileScanScreen(ScreenContent):
                             futures, timeout=0.2, return_when=FIRST_COMPLETED
                         )
                         for fut in done_set:
-                            # Re-raise any exception from the worker (except
-                            # _ScanCancelled, which only flags cancellation).
+                            # R1b: bắt MỌI ngoại lệ của task (trước đây chỉ
+                            # _ScanCancelled — lỗi save trong finally của
+                            # process_one thoát ra ngoài, phần hàng đợi chưa
+                            # nộp bị bỏ, lượt vẫn báo hoàn tất và dọn journal).
                             try:
                                 fut.result()
                             except _ScanCancelled:
                                 cancelled[0] = True
+                            except Exception as exc:
+                                logging.getLogger(__name__).exception(
+                                    "task quét file lỗi ngoài dự kiến"
+                                )
+                                request_producer_stop(
+                                    f"Lỗi ngoài dự kiến ở một file: {exc}"
+                                )
+                                task_error[0] = str(exc)
                         submit_window()
                     if self._cancel_event.is_set():
                         cancelled[0] = True
@@ -5645,14 +6450,28 @@ class SecretFileScanScreen(ScreenContent):
 
                 # HAI PHA CÓ RÀO (R6): nhóm quét lại file mật kết thúc HOÀN
                 # TOÀN trước khi nhóm pending bắt đầu — chỉ "đặt trước" trong
-                # cửa sổ 32 future không bảo đảm thứ tự đó.
+                # cửa sổ 32 future không bảo đảm thứ tự đó. R1b: producer_stop
+                # (lỗi task ngoài dự kiến) cũng dừng cấp pha mới — phần còn
+                # lại của lượt về trạng thái resume được thay vì bỏ nửa chừng
+                # rồi báo hoàn tất.
                 if kie_rescan_tasks:
                     run_phase(kie_rescan_tasks, True, kie_only_norms)
                 if rescan_tasks:
                     run_phase(rescan_tasks, True)
-                if not self._cancel_event.is_set() and kie_only_tasks:
+                phase_gate = (
+                    not self._cancel_event.is_set()
+                    and not producer_stop.is_set()
+                )
+                if phase_gate and changed_tasks:
+                    # Review P2: file ĐỔI chạy ở PHA REPLACE (replace=True) —
+                    # commit phát _results_replace từng file: kết quả mới rỗng
+                    # thì dòng mật của phiên bản cũ RỜI bảng (Excel xuất theo
+                    # bảng nên sạch theo). Nhánh pending thường (thêm dòng)
+                    # sẽ giữ lại dòng cũ — không dùng cho nhóm này.
+                    run_phase(changed_tasks, True)
+                if phase_gate and kie_only_tasks:
                     run_phase(kie_only_tasks, False, kie_only_norms)
-                if not self._cancel_event.is_set():
+                if phase_gate:
                     run_phase(pending, False)
                 if pending_commits:
                     # GĐ K (PLAN v5.1 §4.3): completion = metadata CUỐI —
@@ -5726,6 +6545,16 @@ class SecretFileScanScreen(ScreenContent):
                             "err",
                         )
                         pending_commits.clear()
+        except Exception as exc:
+            # R1-review: lỗi ngoài dự kiến giữa pha chính — bắt lại để điều
+            # kiện incomplete bên dưới BIẾT lỗi (trước đây finally phát tín
+            # hiệu mà không hay biết exception đang xuyên qua, lượt có thể bị
+            # báo hoàn tất kèm dọn journal); sau đó tiếp tục qua finally để
+            # phát đúng MỘT tín hiệu kết thúc với durability False.
+            logging.getLogger(__name__).exception(
+                "lượt quét file mật lỗi ngoài dự kiến trong pha chính"
+            )
+            unexpected_error[0] = str(exc)
         finally:
             if cancelled[0] or self._cancel_event.is_set():
                 # P2-3/P1-05: dừng lượt → hủy job KIE của ĐÚNG lượt này. Job
@@ -5755,14 +6584,26 @@ class SecretFileScanScreen(ScreenContent):
                 run_gate["open"] = False
             with state_lock:
                 # Chưa xong hẳn → giữ journal: dừng tay, còn file lỗi, còn
-                # file mật chờ quét lại, hoặc migration nâng cấp chưa xác
-                # nhận xong (R1 — không chỉ đếm lỗi/hủy của lượt hiện tại).
+                # file mật chờ quét lại, migration nâng cấp chưa xác nhận
+                # xong (R1 — không chỉ đếm lỗi/hủy của lượt hiện tại), hoặc
+                # đồng bộ registry từ journal còn lỗi (P1-review vòng 4 —
+                # journal là nguồn đối chiếu duy nhất, dọn mất là cache cũ
+                # sống sót thành kết luận sai).
+                # R1-review: điều kiện hoàn tất phải phản ánh TOÀN BỘ snapshot
+                # phạm vi đã đạt trạng thái cuối — lỗi ngoài dự kiến của task
+                # (task_error), lỗi pha chính (unexpected_error), hoặc còn
+                # task chưa hoàn tất so với tổng (folder_done < total) đều
+                # làm lượt CHƯA hoàn tất (giữ journal, resume xử lý phần còn).
                 incomplete = (
                     cancelled[0]
                     or producer_stop.is_set()
                     or failures[0] > 0
                     or prog.needs_continue()
                     or not upgraded_ok
+                    or sync_failed[0] > 0
+                    or bool(task_error[0])
+                    or bool(unexpected_error[0])
+                    or folder_done[0] < progress_total
                 )
                 # P2-I: barrier bền — mọi entry đã commit đã save (fsync)
                 # trong commit_artifact; trước khi quyết định discard, chắc
@@ -5834,9 +6675,17 @@ class SecretFileScanScreen(ScreenContent):
             self._scan_finished.emit(
                 {
                     "total": total,
+                    # R6-review: số file đạt trạng thái cuối ĐẾM THEO FILE
+                    # (folder_done tăng đúng một lần trong finally của mỗi
+                    # task) — trước đây tử số cộng mù scanned+skipped+
+                    # cache_skipped, thiếu carried/cont_skipped/replace và
+                    # có thể đúp file "done nhưng đang quét lại".
+                    "completed_files": folder_done[0],
                     "scanned": scanned[0],
                     "skipped": skipped,
                     "cache_skipped": cache_skipped[0],
+                    "carried": carried[0],
+                    "cont_skipped": cont_skipped[0],
                     "junk": junk[0],
                     "failures": failures[0],
                     "rescan_pending": len(prog.rescan_pending),
@@ -5856,6 +6705,12 @@ class SecretFileScanScreen(ScreenContent):
                     "mode": mode_key,
                 }
             )
+            # R1-review: báo cho wrapper biết tín hiệu kết thúc ĐÃ phát —
+            # wrapper không phát lại trên exception xuyên qua đến đây.
+            # C2-review: giải phóng tham chiếu lớn (registry/progress) ngay
+            # khi kết thúc — cả trên đường thành công.
+            run_ctx["finished_emitted"] = True
+            run_ctx["res"] = None
 
     # ------------------------------------------------------------------
     # Xem trước (panel phải)
@@ -6335,7 +7190,7 @@ class SecretFileScanScreen(ScreenContent):
             if not self._loaded_from:
                 self._loaded_from = first
             self._loaded_files.update(os.path.abspath(p) for p in paths)
-        # Gán lại thư mục quét gốc cho nút "Bắt đầu quét" CHỈ khi toàn bộ
+        # Gán lại thư mục quét gốc cho nút "Quét" CHỈ khi toàn bộ
         # dòng cùng một gốc; danh sách gộp đa thư mục thì giữ nguyên ô
         # thư mục để người dùng tự chọn nơi quét tiếp.
         roots: dict[str, str] = {}
@@ -6960,6 +7815,8 @@ class SecretFileScanScreen(ScreenContent):
         scanned = int(payload.get("scanned") or 0)
         skipped = int(payload.get("skipped") or 0)
         cache_skipped = int(payload.get("cache_skipped") or 0)
+        carried = int(payload.get("carried") or 0)
+        cont_skipped = int(payload.get("cont_skipped") or 0)
         junk = int(payload.get("junk") or 0)
         failures = int(payload.get("failures") or 0)
         cancelled = bool(payload.get("cancelled"))
@@ -6982,6 +7839,8 @@ class SecretFileScanScreen(ScreenContent):
             "scanned": scanned,
             "skipped": skipped,
             "cache_skipped": cache_skipped,
+            "carried": carried,
+            "cont_skipped": cont_skipped,
             "junk": junk,
             "failures": failures,
             "updated": updated,
@@ -6992,7 +7851,10 @@ class SecretFileScanScreen(ScreenContent):
         }
         self._set_running_ui(False)
         prefix = "Đã dừng" if cancelled else ("Hoàn tất" if complete else "Chưa hoàn tất")
-        detail = f"quét {scanned + skipped + cache_skipped}/{total} file"
+        # R6-review: tử số lấy từ folder_done (đếm theo FILE, một nguồn với
+        # thanh tiến độ) thay vì cộng mù các counter theo nhánh.
+        completed_files = int(payload.get("completed_files") or 0)
+        detail = f"quét {completed_files}/{total} file"
         notes = []
         if payload.get("stop_reason"):
             notes.append(str(payload["stop_reason"]))
@@ -7002,6 +7864,10 @@ class SecretFileScanScreen(ScreenContent):
             notes.append(f"kế thừa {skipped} file đã quét")
         if cache_skipped:
             notes.append(f"tận dụng {cache_skipped} file không đổi")
+        if carried:
+            notes.append(f"giữ kết luận cũ {carried} file mật")
+        if cont_skipped:
+            notes.append(f"{cont_skipped} file hết trang bỏ qua")
         if junk:
             notes.append(f"bỏ qua {junk} file hỏng")
         if notes:
@@ -7031,7 +7897,7 @@ class SecretFileScanScreen(ScreenContent):
         if cancelled:
             self.log_message.emit(
                 "Tiến độ quét đã được lưu — chọn lại đúng thư mục này rồi bấm "
-                "\"Bắt đầu quét\" để tiếp tục từ nơi dừng.",
+                "\"Quét\" để tiếp tục từ nơi dừng.",
                 "info",
             )
 

@@ -210,10 +210,12 @@ def test_journal_legacy_v1_is_loaded(tmp_path) -> None:
     assert prog.done_files() == {"a.pdf"}
     assert len(prog.matches) == 1
     # Tạo mới phải dọn cả journal v1 lẫn v2 (ghi đè v2 mới).
+    prog.close()  # R3-review: nhả khóa owner trước khi create
     ssp.SecretScanProgress.create(folder, "fast", NEW_VERSION)
     assert not os.path.exists(legacy)
     prog2 = ssp.SecretScanProgress.load(folder, "fast")
     assert prog2 is not None and prog2.app_version == NEW_VERSION
+    prog2.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1246,7 +1248,7 @@ open(fail_flag, "w").write("1")
 
 _orig_crf = ssp.SecretScanProgress.commit_replace_file
 
-def _crf_marked(self, rel, abs_norm, match_dicts):
+def _crf_marked(self, rel, abs_norm, match_dicts, **kw):
     if os.path.exists(fail_flag):
         raise OSError("injected journal publish failure")
     _orig_crf(self, rel, abs_norm, match_dicts)
@@ -1297,6 +1299,7 @@ assert "f0.pdf" in after.rescan_pending, (
 assert "f0.pdf" not in after.ok_files(), (
     "publish lỗi → không được coi là đã có kết quả bền vững"
 )
+after.close()  # R3-review: nhả khóa owner — lượt 2 load lại được
 
 # Lượt 2: hết lỗi → nghĩa vụ chuyển thành kết quả bền vững.
 os.remove(fail_flag)
@@ -1308,6 +1311,7 @@ if after is not None:
     assert "f0.pdf" not in after.rescan_pending, (
         f"lượt thành công → hết nghĩa vụ (thấy {after.rescan_pending})"
     )
+    after.close()
 reg = ssp.FileRegistry.load()
 hit = reg.lookup_with_status(
     f0, os.path.getsize(f0), os.path.getmtime(f0), "fast", NEW_VERSION
@@ -1511,6 +1515,7 @@ assert summary.get("failures", 0) >= 1, (
 )
 after = ssp.SecretScanProgress.load(folder, "fast")
 assert after is not None, "chưa có kết quả bền vững → journal phải được giữ"
+after.close()  # R3-review: nhả khóa owner — lượt 2 load lại được
 reg = ssp.FileRegistry.load()
 hit = reg.lookup_with_status(f0, os.path.getsize(f0), os.path.getmtime(f0),
                              "fast", NEW_VERSION)
@@ -1536,6 +1541,7 @@ if after is not None:
     assert "f0.pdf" not in after.rescan_pending, (
         f"lượt thành công → hết nghĩa vụ (thấy {after.rescan_pending})"
     )
+    after.close()
 reg = ssp.FileRegistry.load()
 hit = reg.lookup_with_status(f0, os.path.getsize(f0), os.path.getmtime(f0),
                              "fast", NEW_VERSION)
@@ -1573,11 +1579,18 @@ folder = os.path.join(tmp, "kho")
 os.makedirs(folder)
 f0 = os.path.join(folder, "f0.pdf")
 open(f0, "wb").write(b"%%PDF-1.4 fake")
+f1 = os.path.join(folder, "f1.pdf")  # file hoàn tất thật (không pending)
+open(f1, "wb").write(b"%%PDF-1.4 fake")
+st_f1 = os.stat(f1)
 ssp.progress_dir = lambda: os.path.join(tmp, "scan_progress")
 
 prog = ssp.SecretScanProgress.create(folder, "fast", OLD_VERSION)
 prog.record_file("f0.pdf", "ok")
 prog.record_matches([{"source_path": f0, "relative_path": "f0.pdf",
+                      "keyword": "MẬT", "page_number": 1,
+                      "mode": "Trang đầu", "ocr_pdf_path": "", "note": "x"}])
+prog.record_file("f1.pdf", "ok")
+prog.record_matches([{"source_path": f1, "relative_path": "f1.pdf",
                       "keyword": "MẬT", "page_number": 1,
                       "mode": "Trang đầu", "ocr_pdf_path": "", "note": "x"}])
 prog.save(); prog.close()
@@ -1632,6 +1645,8 @@ assert "f0.pdf" in after.rescan_pending, (
     f"file phải còn nghĩa vụ quét lại (thấy {after.rescan_pending})"
 )
 reg = ssp.FileRegistry.load()
+hit_f1 = reg.lookup_with_status(f1, st_f1.st_size, st_f1.st_mtime,
+                                "fast", NEW_VERSION)
 hit = reg.lookup_with_status(f0, os.path.getsize(f0), os.path.getmtime(f0),
                              "fast", NEW_VERSION)
 inherited = reg.inherited_count()
@@ -1640,8 +1655,12 @@ assert inherited >= 1, (
     "record lỗi → entry bền vững còn lại phải là entry KẾ THỪA (RAM rollback "
     "giữ entry cũ); entry kết quả mới KHÔNG được ghi đè bền vững"
 )
-assert hit is not None and hit[0], (
-    "kịch bản replace phải còn entry cũ tra được (không mất dữ liệu cũ)"
+assert hit_f1 is not None and hit_f1[0], (
+    "entry kế thừa của file hoàn tất (f1) tra được — không mất dữ liệu cũ"
+)
+assert hit is None, (
+    "P2 vòng 5: file còn nghĩa vụ quét lại (f0) KHÔNG được kế thừa/đóng dấu "
+    "cache — kết quả tạm không được nằm trong registry"
 )
 print("R3-01-REPEATED-OK")
 """ % {"repo": os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))}
@@ -1686,8 +1705,8 @@ st_scan = os.stat(f0)  # fingerprint của phiên bản SẼ được đọc
 # commit_replace_file chạy (validation đã xong), TRƯỚC khi registry.record.
 _orig_crf = ssp.SecretScanProgress.commit_replace_file
 
-def _crf_mutate(self, rel, abs_norm, match_dicts):
-    _orig_crf(self, rel, abs_norm, match_dicts)
+def _crf_mutate(self, rel, abs_norm, match_dicts, **kw):
+    _orig_crf(self, rel, abs_norm, match_dicts, **kw)
     with open(_mutate["path"], "ab") as f:
         f.write(b"-modified-after-scan")
 
@@ -1784,7 +1803,7 @@ prog.save(); prog.close()
 _orig_crf = ssp.SecretScanProgress.commit_replace_file
 _fault = {"left": 1}
 
-def _crf_marked(self, rel, abs_norm, match_dicts):
+def _crf_marked(self, rel, abs_norm, match_dicts, **kw):
     if _fault["left"] > 0:
         _fault["left"] -= 1
         raise OSError("injected journal publish failure")
