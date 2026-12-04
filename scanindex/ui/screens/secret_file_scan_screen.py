@@ -1593,10 +1593,13 @@ def _cont_plan_counts(
     trước, rồi _continue_classify theo CONT_SOURCE_WINDOWS) và đếm theo
     nhóm: cached (đã phủ kín trong lịch sử "thorough" — worker bỏ qua qua
     cache), carry (mang kết luận cũ), skip (hết trang), window10/window1
-    (quét tiếp từ trang 11/2), full (quét toàn bộ)."""
+    (quét tiếp từ trang 11/2), full (quét toàn bộ). Kèm số file CÓ LỊCH SỬ
+    theo từng nguồn kế thừa (src10 = có entry "thorough10", src1 = chỉ có
+    entry "fast") — trả lời "thư mục đã có đợt quét nào" cho hộp thoại."""
     counts = {
         "cached": 0, "carry": 0, "skip": 0,
         "window10": 0, "window1": 0, "full": 0,
+        "src10": 0, "src1": 0,
     }
     for path in files:
         word_doc = os.path.splitext(path)[1].lower() in {".doc", ".docx"}
@@ -1605,6 +1608,19 @@ def _cont_plan_counts(
         except OSError:
             counts["full"] += 1
             continue
+        # Sổ lịch sử theo nguồn: entry tồn tại (bất quãng version) = đợt
+        # quét đó từng chạm file này.
+        try:
+            if registry.lookup_fingerprint(
+                path, st.st_size, st.st_mtime, "thorough10",
+            ) is not None:
+                counts["src10"] += 1
+            elif registry.lookup_fingerprint(
+                path, st.st_size, st.st_mtime, "fast",
+            ) is not None:
+                counts["src1"] += 1
+        except Exception:
+            pass
         try:
             hit = registry.lookup_with_status(
                 path, st.st_size, st.st_mtime, "thorough", app_version,
@@ -4750,6 +4766,20 @@ class SecretFileScanScreen(ScreenContent):
                 )
             finally:
                 QApplication.restoreOverrideCursor()
+            # Sổ đợt quét hoàn tất (lượt DỪNG giữa chừng không nằm đây —
+            # journal của nó còn và hộp thoại Tiếp tục quét đã hiển thị).
+            try:
+                history = ssp.run_history_for_folder(folder)
+            except Exception:
+                history = []
+            history_lines = [
+                "• "
+                + _scan_mode_label(str(h.get("mode") or ""))
+                + f" — bắt đầu {str(h.get('started_at') or '?').replace('T', ' ')}"
+                + f" · {int(h.get('done') or 0)} file, lỗi "
+                f"{int(h.get('err') or 0)}, dòng mật {int(h.get('found') or 0)}"
+                for h in history[:5]
+            ]
             self.log_message.emit(
                 "Tìm tiếp: kế hoạch từ lịch sử đã lưu — "
                 f"đã phủ kín {counts['cached']} · mang kết luận cũ "
@@ -4758,11 +4788,15 @@ class SecretFileScanScreen(ScreenContent):
                 f"{counts['window1']} · quét toàn bộ {counts['full']}.",
                 "info",
             )
-            lines = [
-                "Lượt quét trước của thư mục này đã hoàn tất (không còn",
-                "tiến độ dở). \"Tìm tiếp\" sẽ dựa trên lịch sử quét đã lưu:",
-                "",
-            ]
+            lines = []
+            if history_lines:
+                lines.append(
+                    "Lịch sử quét đã hoàn tất của thư mục này "
+                    "(sổ scan_progress, tối đa 5 lượt mới nhất):"
+                )
+                lines += history_lines
+                lines.append("")
+            lines.append("Kế hoạch \"Tìm tiếp\" (dùng nguồn kế thừa rộng nhất):")
             if counts["cached"]:
                 lines.append(
                     f"• {counts['cached']} file đã có kết quả đầy đủ trong "
@@ -4790,21 +4824,29 @@ class SecretFileScanScreen(ScreenContent):
                     f"• {counts['full']} file quét toàn bộ (file mới/đã đổi, "
                     "DOC/DOCX hoặc chưa có lịch sử)"
                 )
-            lines += ["", "Bắt đầu lượt quét này?"]
+            lines += ["", "Chạy lượt quét này thế nào?"]
             box = QMessageBox(self)
             box.setIcon(QMessageBox.Icon.Question)
             box.setWindowTitle("Tìm tiếp — kế hoạch quét")
             box.setText("\n".join(lines))
             btn_run = box.addButton(
-                "Bắt đầu quét", QMessageBox.ButtonRole.AcceptRole
+                "Bắt đầu Tìm tiếp", QMessageBox.ButtonRole.AcceptRole
+            )
+            btn_restart = box.addButton(
+                "Quét lại từ đầu", QMessageBox.ButtonRole.DestructiveRole
             )
             btn_cancel = box.addButton(
                 "Hủy", QMessageBox.ButtonRole.RejectRole
             )
             box.setDefaultButton(btn_run)
             box.exec()
-            if box.clickedButton() is btn_cancel:
+            clicked = box.clickedButton()
+            if clicked is btn_cancel:
                 return False
+            if clicked is btn_restart:
+                # Đúng nghĩa "Quét lại từ đầu" của hộp thoại resume: quét
+                # thật toàn bộ — không cache, không kế thừa cửa sổ.
+                decision.restart_full = True
             stash = True
             self._cont_registry_for_run = registry
             return True
@@ -6847,6 +6889,16 @@ class SecretFileScanScreen(ScreenContent):
                         prog.save()
                         prog.kie_spool_gc(durability_confirmed=True)
                         prog.save()
+                        # Ghi sổ đợt hoàn tất TRƯỚC khi discard — journal
+                        # biến mất, sổ run history là nơi duy nhất còn nhớ
+                        # "đã có đợt quét nào, khi nào" cho hộp thoại Tìm
+                        # tiếp. Best-effort, không đổ lượt đã xong.
+                        done_n, err_n, skip_n, found_n = prog.stats()
+                        ssp.append_run_history(
+                            folder, mode_key, prog.started_at,
+                            time.strftime("%Y-%m-%dT%H:%M:%S"),
+                            done_n, err_n, skip_n, found_n, app_version,
+                        )
                         prog.discard()
                     except Exception:
                         incomplete = True
