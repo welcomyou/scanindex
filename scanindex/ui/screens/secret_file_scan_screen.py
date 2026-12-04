@@ -1582,6 +1582,58 @@ def _continue_classify(
     return ("full", [], "", 0)
 
 
+def _cont_plan_counts(
+    registry,  # FileRegistry
+    files: list[str],
+    app_version: str,
+) -> dict[str, int]:
+    """Kế hoạch "Tìm tiếp" cho CẢ danh sách file — hàm thuần để test.
+
+    Tra giống logic per-file của worker (lookup_with_status mode "thorough"
+    trước, rồi _continue_classify theo CONT_SOURCE_WINDOWS) và đếm theo
+    nhóm: cached (đã phủ kín trong lịch sử "thorough" — worker bỏ qua qua
+    cache), carry (mang kết luận cũ), skip (hết trang), window10/window1
+    (quét tiếp từ trang 11/2), full (quét toàn bộ)."""
+    counts = {
+        "cached": 0, "carry": 0, "skip": 0,
+        "window10": 0, "window1": 0, "full": 0,
+    }
+    for path in files:
+        word_doc = os.path.splitext(path)[1].lower() in {".doc", ".docx"}
+        try:
+            st = os.stat(path)
+        except OSError:
+            counts["full"] += 1
+            continue
+        try:
+            hit = registry.lookup_with_status(
+                path, st.st_size, st.st_mtime, "thorough", app_version,
+            )
+        except Exception:
+            hit = None
+        if hit is not None:
+            counts["cached"] += 1
+            continue
+        pages = -1 if word_doc else _pdf_page_count(path)
+        try:
+            kind, _dicts, _status, offset = _continue_classify(
+                registry, path, st.st_size, st.st_mtime, pages, word_doc,
+            )
+        except Exception:
+            kind, offset = "full", 0
+        if kind == "carry":
+            counts["carry"] += 1
+        elif kind == "skip":
+            counts["skip"] += 1
+        elif kind == "window" and offset >= 10:
+            counts["window10"] += 1
+        elif kind == "window":
+            counts["window1"] += 1
+        else:
+            counts["full"] += 1
+    return counts
+
+
 def _rebase_match_pages(matches: list, offset: int) -> None:
     """Đổi chỉ số CỬA SỔ → chỉ số FILE GỐC cho ``page_number`` của matches
     "Tìm tiếp" (dấu ở trang 15 của file gốc hiển thị/là trang 15, không phải
@@ -4089,6 +4141,9 @@ class SecretFileScanScreen(ScreenContent):
         self.setStyleSheet(f"background: {COLOR_BG};")
         self._busy = False
         self._cancel_event = threading.Event()
+        # Registry mở sẵn bởi hộp thoại kế hoạch Tìm tiếp — worker tái dùng
+        # (khóa single-writer chỉ cấp một lần), luôn clear sau khi nhận.
+        self._cont_registry_for_run: "ssp.FileRegistry | None" = None
         self._pool_warm_started = False
         self._pool_ready_flag = False
         # Dấu "không phải mật" tồn tại qua các phiên app: load 1 lần, dùng chung.
@@ -4644,6 +4699,122 @@ class SecretFileScanScreen(ScreenContent):
     def _scan_mode(self) -> tuple[str, bool, int]:
         return self._scan_mode_for_key(self.mode_combo.currentData() or "fast")
 
+    def _cont_plan_and_confirm(
+        self, folder: str, decision: "ResumeDecision", mode_key: str
+    ) -> bool:
+        """Hộp thoại kế hoạch cho "Tìm tiếp" khi KHÔNG có journal dở.
+
+        Lượt quét HOÀN TẤT bị discard journal (kết quả đã nằm trong
+        registry) nên _resume_decision không có gì để hỏi và lượt bắt đầu
+        im lặng. Hộp thoại này tóm tắt kế hoạch Tìm tiếp suy từ registry
+        (cached/carry/skip/window/full) và xin xác nhận trước khi chạy.
+
+        Trả True khi chạy tiếp (kể cả khi không đủ điều kiện hiện hộp
+        thoại), False khi người dùng Hủy. Registry mở ở đây được giữ lại
+        trên ``self._cont_registry_for_run`` cho worker tái dùng — khóa
+        single-writer chỉ cấp một lần, load thứ hai sẽ rơi vào readonly.
+        """
+        if (
+            mode_key != "thorough_cont"
+            or decision.prog is not None
+            or bool(getattr(decision, "restart_full", False))
+            or not self.history_checkbox.isChecked()
+        ):
+            return True
+        try:
+            registry = ssp.FileRegistry.load()
+        except Exception:
+            return True
+        if getattr(registry, "readonly", False):
+            # Khóa thuộc tiến trình khác — worker sẽ log cảnh báo chi tiết.
+            try:
+                registry.close()
+            except Exception:
+                pass
+            return True
+        stash = False
+        try:
+            from PySide6.QtWidgets import QApplication
+
+            files = list(_iter_supported_files(folder))
+            if not files or len(files) > 1500:
+                # Thư mục rỗng (worker tự báo) hoặc quá lớn (đếm trang cả
+                # nghìn file sẽ treo UI) — bỏ hộp thoại, worker vẫn chạy.
+                return True
+            from scanindex.infra.version import get_version
+
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                counts = _cont_plan_counts(
+                    registry, files, get_version()
+                )
+            finally:
+                QApplication.restoreOverrideCursor()
+            self.log_message.emit(
+                "Tìm tiếp: kế hoạch từ lịch sử đã lưu — "
+                f"đã phủ kín {counts['cached']} · mang kết luận cũ "
+                f"{counts['carry']} · hết trang {counts['skip']} · "
+                f"quét tiếp từ trang 11 {counts['window10']} · từ trang 2 "
+                f"{counts['window1']} · quét toàn bộ {counts['full']}.",
+                "info",
+            )
+            lines = [
+                "Lượt quét trước của thư mục này đã hoàn tất (không còn",
+                "tiến độ dở). \"Tìm tiếp\" sẽ dựa trên lịch sử quét đã lưu:",
+                "",
+            ]
+            if counts["cached"]:
+                lines.append(
+                    f"• {counts['cached']} file đã có kết quả đầy đủ trong "
+                    "lịch sử — bỏ qua"
+                )
+            if counts["carry"]:
+                lines.append(
+                    f"• {counts['carry']} file mang kết luận cũ (đã có dòng "
+                    "mật lần trước) — bỏ qua"
+                )
+            if counts["skip"]:
+                lines.append(f"• {counts['skip']} file đã phủ hết trang — bỏ qua")
+            if counts["window10"]:
+                lines.append(
+                    f"• {counts['window10']} file quét TIẾP từ trang 11 "
+                    "(bỏ qua 10 trang đầu đã quét)"
+                )
+            if counts["window1"]:
+                lines.append(
+                    f"• {counts['window1']} file quét TIẾP từ trang 2 "
+                    "(bỏ qua trang đầu đã quét)"
+                )
+            if counts["full"]:
+                lines.append(
+                    f"• {counts['full']} file quét toàn bộ (file mới/đã đổi, "
+                    "DOC/DOCX hoặc chưa có lịch sử)"
+                )
+            lines += ["", "Bắt đầu lượt quét này?"]
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle("Tìm tiếp — kế hoạch quét")
+            box.setText("\n".join(lines))
+            btn_run = box.addButton(
+                "Bắt đầu quét", QMessageBox.ButtonRole.AcceptRole
+            )
+            btn_cancel = box.addButton(
+                "Hủy", QMessageBox.ButtonRole.RejectRole
+            )
+            box.setDefaultButton(btn_run)
+            box.exec()
+            if box.clickedButton() is btn_cancel:
+                return False
+            stash = True
+            self._cont_registry_for_run = registry
+            return True
+        finally:
+            if not stash:
+                try:
+                    registry.close()
+                except Exception:
+                    pass
+
     def _run_clicked(self) -> None:
         folder = self.folder_edit.text().strip()
         if not folder or not os.path.isdir(folder):
@@ -4677,6 +4848,11 @@ class SecretFileScanScreen(ScreenContent):
             )
             if answer != QMessageBox.StandardButton.Yes:
                 return
+
+        # Tìm tiếp không có journal dở (lượt trước hoàn tất): báo kế hoạch
+        # suy từ lịch sử registry + xin xác nhận, thay vì bắt đầu im lặng.
+        if not self._cont_plan_and_confirm(folder, decision, mode_key):
+            return
 
         self._busy = True
         self._cancel_event.clear()
@@ -5136,9 +5312,22 @@ class SecretFileScanScreen(ScreenContent):
             prog.app_version != app_version or bool(prog.migration)
         )
         cont_mode = mode_key == "thorough_cont"
-        registry = (
-            ssp.FileRegistry.load() if (use_history or needs_upgrade) else None
-        )
+        # Registry mở sẵn từ hộp thoại kế hoạch Tìm tiếp — khóa single-writer
+        # chỉ cấp MỘT lần nên worker TÁI DỤNG thay vì load lại (load thứ hai
+        # cùng tiến trình sẽ rơi vào readonly/no-cache).
+        preloaded = self._cont_registry_for_run
+        self._cont_registry_for_run = None
+        if preloaded is not None and not (use_history or needs_upgrade):
+            try:
+                preloaded.close()
+            except Exception:
+                pass
+            preloaded = None
+        registry = preloaded
+        if registry is None:
+            registry = (
+                ssp.FileRegistry.load() if (use_history or needs_upgrade) else None
+            )
         # R1-review: đăng ký để wrapper dọn handle khi lỗi trước try chính.
         run_ctx["res"]["registry"] = registry
         if registry is not None and getattr(registry, "readonly", False):
