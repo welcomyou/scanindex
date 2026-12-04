@@ -1527,6 +1527,16 @@ def _derive_status_from_matches(match_dicts: list[dict]) -> str:
     return "confirmed_positive" if match_dicts else "clean"
 
 
+def _mark_reused_match(match_dict: dict) -> dict:
+    """Use the same visible provenance for cached, carried and resumed rows."""
+    fixed = dict(match_dict)
+    marker = "kế thừa từ lượt quét trước"
+    note = str(fixed.get("note") or "")
+    if marker not in note:
+        fixed["note"] = f"{note}; {marker}" if note else marker
+    return fixed
+
+
 def _journal_matches_equal(a: list[dict], b: list[dict]) -> bool:
     """Hai danh sách kết luận có giống hệt nhau không (so tổng thể, không
     đòi hỏi thứ tự key) — dùng để phát hiện entry registry stale so với
@@ -1586,6 +1596,7 @@ def _cont_plan_counts(
     registry,  # FileRegistry
     files: list[str],
     app_version: str,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, int]:
     """Kế hoạch "Tìm tiếp" cho CẢ danh sách file — hàm thuần để test.
 
@@ -1602,6 +1613,8 @@ def _cont_plan_counts(
         "src10": 0, "src1": 0,
     }
     for path in files:
+        if cancel_event is not None and cancel_event.is_set():
+            raise _ScanCancelled()
         word_doc = os.path.splitext(path)[1].lower() in {".doc", ".docx"}
         try:
             st = os.stat(path)
@@ -1648,6 +1661,40 @@ def _cont_plan_counts(
         else:
             counts["full"] += 1
     return counts
+
+
+def _build_cont_plan(folder: str, cancel_event: threading.Event) -> dict:
+    """Background-only I/O; ownership of a returned registry passes to caller."""
+    files = []
+    for path in _iter_supported_files(folder):
+        if cancel_event.is_set():
+            raise _ScanCancelled()
+        files.append(path)
+        if len(files) > 1500:
+            return {"limited": True, "history": ssp.run_history_for_folder(folder)}
+    if cancel_event.is_set():
+        raise _ScanCancelled()
+    if not files:
+        return {"empty": True}
+    registry = ssp.FileRegistry.load()
+    transferred = False
+    try:
+        if cancel_event.is_set():
+            raise _ScanCancelled()
+        if registry.readonly:
+            return {"unavailable": True}
+        from scanindex.infra.version import get_version
+
+        counts = _cont_plan_counts(registry, files, get_version(), cancel_event)
+        history = ssp.run_history_for_folder(folder)
+        if cancel_event.is_set():
+            raise _ScanCancelled()
+        result = {"registry": registry, "counts": counts, "history": history}
+        transferred = True
+        return result
+    finally:
+        if not transferred:
+            registry.close()
 
 
 def _rebase_match_pages(matches: list, offset: int) -> None:
@@ -3989,6 +4036,33 @@ def _split_pending(
     return pending, skipped
 
 
+class _ContPlanProgressDialog(QDialog):
+    """Keep Qt responsive until background planning has released its resources."""
+
+    def __init__(self, cancel_event: threading.Event, parent=None):
+        super().__init__(parent)
+        self._cancel_event = cancel_event
+        self.setWindowTitle("Tìm tiếp — đang lập kế hoạch")
+        layout = QVBoxLayout(self)
+        self._label = QLabel("Đang đọc lịch sử và xác định phần trang còn lại…", self)
+        layout.addWidget(self._label)
+        bar = QProgressBar(self)
+        bar.setRange(0, 0)
+        layout.addWidget(bar)
+        self._cancel_button = QPushButton("Hủy", self)
+        self._cancel_button.clicked.connect(self.reject)
+        layout.addWidget(self._cancel_button)
+
+    def reject(self):
+        self._cancel_event.set()
+        self._label.setText("Đang dừng lập kế hoạch…")
+        self._cancel_button.setEnabled(False)
+
+    def closeEvent(self, event):
+        event.ignore()
+        self.reject()
+
+
 class _BusySpinner(QWidget):
     """Icon "đang tải" xoay — hiển thị trong vùng xem trước khi convert."""
 
@@ -4737,41 +4811,72 @@ class SecretFileScanScreen(ScreenContent):
             or not self.history_checkbox.isChecked()
         ):
             return True
-        try:
-            registry = ssp.FileRegistry.load()
-        except Exception:
-            return True
-        if getattr(registry, "readonly", False):
-            # Khóa thuộc tiến trình khác — worker sẽ log cảnh báo chi tiết.
-            try:
-                registry.close()
-            except Exception:
-                pass
-            return True
+        registry = None
         stash = False
+        was_busy = self._busy
+        self._busy = True
+        self._cancel_event.clear()
+        self._set_running_ui(True)
+        result = {}
+        finished = threading.Event()
+        handoff_lock = threading.Lock()
+        handoff_open = [True]
         try:
-            from PySide6.QtWidgets import QApplication
+            dialog = _ContPlanProgressDialog(self._cancel_event, self)
 
-            files = list(_iter_supported_files(folder))
-            if not files or len(files) > 1500:
-                # Thư mục rỗng (worker tự báo) hoặc quá lớn (đếm trang cả
-                # nghìn file sẽ treo UI) — bỏ hộp thoại, worker vẫn chạy.
-                return True
-            from scanindex.infra.version import get_version
+            def prepare():
+                try:
+                    prepared = _build_cont_plan(folder, self._cancel_event)
+                    with handoff_lock:
+                        if not handoff_open[0] or self._cancel_event.is_set():
+                            abandoned = prepared.get("registry")
+                            if abandoned is not None:
+                                abandoned.close()
+                            result["cancelled"] = True
+                        else:
+                            result.update(prepared)
+                except _ScanCancelled:
+                    result["cancelled"] = True
+                except Exception as exc:
+                    logging.getLogger(__name__).exception("Không lập được kế hoạch Tìm tiếp")
+                    result["error"] = str(exc)
+                finally:
+                    finished.set()
 
-            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            timer = QTimer(dialog)
+            timer.setInterval(25)
+
+            def poll():
+                if finished.is_set():
+                    dialog.accept()
+                elif self._cancel_event.is_set():
+                    dialog.reject()
+
+            timer.timeout.connect(poll)
             try:
-                counts = _cont_plan_counts(
-                    registry, files, get_version()
-                )
+                worker = threading.Thread(target=prepare, name="secret-scan-plan", daemon=True)
+                worker.start()
+                timer.start()
+                dialog.exec()
             finally:
-                QApplication.restoreOverrideCursor()
+                timer.stop()
+                dialog.deleteLater()
+            if not finished.is_set():
+                # Parent/dialog teardown must not abandon a late registry.
+                self._cancel_event.set()
+                return False
+            registry = result.get("registry")
+            if self._cancel_event.is_set() or result.get("cancelled"):
+                return False
+            if result.get("error"):
+                QMessageBox.warning(self, "Không lập được kế hoạch", str(result["error"]))
+                return False
+            if result.get("empty") or result.get("unavailable"):
+                return True
+            counts = result.get("counts")
             # Sổ đợt quét hoàn tất (lượt DỪNG giữa chừng không nằm đây —
             # journal của nó còn và hộp thoại Tiếp tục quét đã hiển thị).
-            try:
-                history = ssp.run_history_for_folder(folder)
-            except Exception:
-                history = []
+            history = result.get("history") or []
             history_lines = [
                 "• Lượt cũ · "
                 + _scan_mode_label(str(h.get("mode") or ""))
@@ -4780,14 +4885,15 @@ class SecretFileScanScreen(ScreenContent):
                 f"{int(h.get('err') or 0)}, dòng mật {int(h.get('found') or 0)}"
                 for h in history[:5]
             ]
-            self.log_message.emit(
-                "Tìm tiếp: kế hoạch từ lịch sử đã lưu — "
-                f"đã phủ kín {counts['cached']} · mang kết luận cũ "
-                f"{counts['carry']} · hết trang {counts['skip']} · "
-                f"quét tiếp từ trang 11 {counts['window10']} · từ trang 2 "
-                f"{counts['window1']} · quét toàn bộ {counts['full']}.",
-                "info",
-            )
+            if counts is not None:
+                self.log_message.emit(
+                    "Tìm tiếp: kế hoạch từ lịch sử đã lưu — "
+                    f"đã phủ kín {counts['cached']} · mang kết luận cũ "
+                    f"{counts['carry']} · hết trang {counts['skip']} · "
+                    f"quét tiếp từ trang 11 {counts['window10']} · từ trang 2 "
+                    f"{counts['window1']} · quét toàn bộ {counts['full']}.",
+                    "info",
+                )
             lines = []
             if history_lines:
                 lines.append(
@@ -4797,30 +4903,36 @@ class SecretFileScanScreen(ScreenContent):
                 lines += history_lines
                 lines.append("")
             lines.append("Kế hoạch LƯỢT NÀY (Tìm tiếp — dùng nguồn kế thừa rộng nhất):")
-            if counts["cached"]:
+            if counts is None:
+                lines.append(
+                    "• Thư mục có trên 1500 file. Từng file sẽ được phân loại "
+                    "theo lịch sử khi chạy; bước kế hoạch không đếm trang toàn bộ kho."
+                )
+                counts = {}
+            if counts.get("cached"):
                 lines.append(
                     f"• {counts['cached']} file đã có kết quả đầy đủ trong "
                     "lịch sử — bỏ qua"
                 )
-            if counts["carry"]:
+            if counts.get("carry"):
                 lines.append(
                     f"• {counts['carry']} file mang kết luận cũ (đã có dòng "
                     "mật lần trước) — bỏ qua, KHÔNG quét lại; dòng cũ giữ "
                     "nguyên số trang gốc nên có thể là trang ≤ 10"
                 )
-            if counts["skip"]:
+            if counts.get("skip"):
                 lines.append(f"• {counts['skip']} file đã phủ hết trang — bỏ qua")
-            if counts["window10"]:
+            if counts.get("window10"):
                 lines.append(
                     f"• {counts['window10']} file quét TIẾP từ trang 11 "
                     "(bỏ qua 10 trang đầu đã quét)"
                 )
-            if counts["window1"]:
+            if counts.get("window1"):
                 lines.append(
                     f"• {counts['window1']} file quét TIẾP từ trang 2 "
                     "(bỏ qua trang đầu đã quét)"
                 )
-            if counts["full"]:
+            if counts.get("full"):
                 lines.append(
                     f"• {counts['full']} file quét toàn bộ (file mới/đã đổi, "
                     "DOC/DOCX hoặc chưa có lịch sử)"
@@ -4842,7 +4954,7 @@ class SecretFileScanScreen(ScreenContent):
             box.setDefaultButton(btn_run)
             box.exec()
             clicked = box.clickedButton()
-            if clicked is btn_cancel:
+            if clicked not in (btn_run, btn_restart) or self._cancel_event.is_set():
                 return False
             if clicked is btn_restart:
                 # Đúng nghĩa "Quét lại từ đầu" của hộp thoại resume: quét
@@ -4851,12 +4963,23 @@ class SecretFileScanScreen(ScreenContent):
             stash = True
             self._cont_registry_for_run = registry
             return True
+        except Exception:
+            logging.getLogger(__name__).exception("Không thể chuẩn bị lượt Tìm tiếp")
+            self._set_status("Không lập được kế hoạch Tìm tiếp — xem log")
+            return False
         finally:
-            if not stash:
+            with handoff_lock:
+                handoff_open[0] = False
+                if not finished.is_set():
+                    self._cancel_event.set()
+                abandoned = registry if registry is not None else result.get("registry")
+            if not stash and abandoned is not None:
                 try:
-                    registry.close()
+                    abandoned.close()
                 except Exception:
                     pass
+            self._busy = was_busy
+            self._set_running_ui(was_busy)
 
     def _run_clicked(self) -> None:
         folder = self.folder_edit.text().strip()
@@ -4897,6 +5020,21 @@ class SecretFileScanScreen(ScreenContent):
         if not self._cont_plan_and_confirm(folder, decision, mode_key):
             return
 
+        try:
+            self._start_scan_worker(folder, first_page_only, decision, mode_key, page_limit)
+        except Exception:
+            registry = self._cont_registry_for_run
+            self._cont_registry_for_run = None
+            if registry is not None:
+                registry.close()
+            if decision.prog is not None:
+                decision.prog.close()
+            self._busy = False
+            self._set_running_ui(False)
+            logging.getLogger(__name__).exception("Không khởi động được lượt quét")
+            self._set_status("Không khởi động được lượt quét — xem log")
+
+    def _start_scan_worker(self, folder, first_page_only, decision, mode_key, page_limit):
         self._busy = True
         self._cancel_event.clear()
         self._reset_results()
@@ -4905,7 +5043,8 @@ class SecretFileScanScreen(ScreenContent):
             # Rel hiển thị tính lại theo thư mục ĐANG quét (R6): match kế
             # thừa từ cache thư mục con mang rel theo thư mục cũ.
             for match_dict in decision.prog.matches:
-                restored = dict(match_dict)
+                restored = (_mark_reused_match(match_dict)
+                            if mode_key == "thorough_cont" else dict(match_dict))
                 source = str(restored.get("source_path") or "")
                 if source:
                     try:
@@ -5221,8 +5360,13 @@ class SecretFileScanScreen(ScreenContent):
         chiếu lớn (registry/progress) trên MỌI đường thoát (C2-review)."""
         run_ctx = {
             "finished_emitted": False,
-            "res": {"work_root": None, "prog": None, "registry": None},
+            "res": {
+                "work_root": None,
+                "prog": decision.prog if decision is not None else None,
+                "registry": self._cont_registry_for_run,
+            },
         }
+        self._cont_registry_for_run = None
         try:
             self._run_worker_impl(
                 folder, first_page_only, decision, mode_key, page_limit,
@@ -5358,8 +5502,7 @@ class SecretFileScanScreen(ScreenContent):
         # Registry mở sẵn từ hộp thoại kế hoạch Tìm tiếp — khóa single-writer
         # chỉ cấp MỘT lần nên worker TÁI DỤNG thay vì load lại (load thứ hai
         # cùng tiến trình sẽ rơi vào readonly/no-cache).
-        preloaded = self._cont_registry_for_run
-        self._cont_registry_for_run = None
+        preloaded = run_ctx["res"]["registry"]
         if preloaded is not None and not (use_history or needs_upgrade):
             try:
                 preloaded.close()
@@ -6157,7 +6300,8 @@ class SecretFileScanScreen(ScreenContent):
                     # được hiển thị/đếm như kết quả sạch đã hoàn tất.
                     fixed_dicts = []
                     for match_dict in cached_dicts:
-                        fixed = dict(match_dict)
+                        fixed = (_mark_reused_match(match_dict)
+                                 if cont_mode else dict(match_dict))
                         fixed["relative_path"] = rel
                         if cached_status == "unconfirmed":
                             note = str(fixed.get("note") or "")
@@ -6249,14 +6393,7 @@ class SecretFileScanScreen(ScreenContent):
                                 # Đánh dấu dòng KẾ THỪA để không bị đọc nhầm
                                 # là phát hiện mới của lượt này (trang giữ số
                                 # gốc — có thể là trang ≤ cửa sổ lượt trước).
-                                note2 = str(fixed.get("note") or "")
-                                if "kế thừa từ lượt quét trước" not in note2:
-                                    fixed["note"] = (
-                                        f"{note2}; kế thừa từ lượt quét trước"
-                                        if note2
-                                        else "kế thừa từ lượt quét trước"
-                                    )
-                                fixed_dicts.append(fixed)
+                                fixed_dicts.append(_mark_reused_match(fixed))
                             for fixed in fixed_dicts:
                                 try:
                                     self._result_found.emit(
@@ -6909,6 +7046,7 @@ class SecretFileScanScreen(ScreenContent):
                             folder, mode_key, prog.started_at,
                             time.strftime("%Y-%m-%dT%H:%M:%S"),
                             done_n, err_n, skip_n, found_n, app_version,
+                            run_id=prog.run_id,
                         )
                         prog.discard()
                     except Exception:

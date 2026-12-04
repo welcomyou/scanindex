@@ -36,6 +36,7 @@ import json
 import os
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 
 STATE_VERSION = 2
@@ -522,6 +523,7 @@ class SecretScanProgress:
         # tục sẽ âm thầm quay lại dùng cache/cửa sổ cho phần còn lại.
         self.restart_full = bool(restart_full)
         self.started_at = _now()
+        self.run_id = uuid.uuid4().hex
         self._done: set[str] = set()
         self._errors: dict[str, str] = {}
         self._skipped: dict[str, str] = {}
@@ -640,6 +642,7 @@ class SecretScanProgress:
             "folder": folder,
             "mode": mode,
             "started_at": prog.started_at,
+            "rid": prog.run_id,
         }
         if prog.app_version:
             header["av"] = prog.app_version
@@ -874,6 +877,14 @@ class SecretScanProgress:
         if header is None:
             return None
         prog.started_at = str(header.get("started_at") or prog.started_at)
+        # Old journals have no ID. Derive a stable fallback so repeated
+        # recovery of the same old journal still publishes only one run.
+        prog.run_id = str(header.get("rid") or "") or (
+            "legacy-" + uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"{_root_identity(folder)}|{mode}|{str(header.get('started_at') or '')}",
+            ).hex
+        )
         prog._lines_at_compact = lines_seen
         if bad_tail:
             if not allow_repair:
@@ -1265,6 +1276,7 @@ class SecretScanProgress:
                 "folder": self.folder,
                 "mode": self.mode,
                 "started_at": self.started_at,
+                "rid": self.run_id,
             }
             if self.app_version:
                 header["av"] = self.app_version
@@ -1845,30 +1857,109 @@ def run_history_path() -> str:
     return os.path.join(progress_dir(), RUN_HISTORY_NAME)
 
 
+def _read_run_history() -> tuple[list[dict], bool]:
+    """Keep complete records even after an older corrupt line.
+
+    Decode per line: a torn UTF-8 character must not hide the valid prefix
+    or records written by an older release after the damaged line.
+    """
+    rows = []
+    damaged = False
+    try:
+        with open(run_history_path(), "rb") as stream:
+            for raw in stream:
+                if not raw.endswith(b"\n"):
+                    damaged = True
+                    continue
+                if not raw.strip():
+                    continue
+                try:
+                    event = json.loads(raw.decode("utf-8"))
+                except (ValueError, UnicodeError):
+                    damaged = True
+                    continue
+                if isinstance(event, dict) and event.get("t") == "run":
+                    rows.append(event)
+    except FileNotFoundError:
+        pass
+    return rows, damaged
+
+
+@contextmanager
+def _run_history_lease():
+    """Serialize publishers with each other and with clear_all/prune."""
+    deadline = time.monotonic() + 1.0
+    while True:
+        with _cleanup_lease(_cleanup_lock_path(run_history_path())) as acquired:
+            if acquired:
+                yield True
+                return
+        if time.monotonic() >= deadline:
+            yield False
+            return
+        time.sleep(0.01)
+
+
+def _repair_run_history(rows: list[dict]) -> None:
+    path = run_history_path()
+    if _backup_corrupt(path) is None:
+        raise OSError("cannot back up damaged run history")
+    with open(path + ".tmp", "w", encoding="utf-8", newline="\n") as stream:
+        for row in rows:
+            stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(path + ".tmp", path)
+
+
 def append_run_history(
     folder: str, mode: str, started_at: str, finished_at: str,
     done: int, err: int, skip: int, found: int, app_version: str = "",
-) -> None:
+    *, run_id: str = "",
+) -> bool:
     """Ghi MỘT dòng cho đợt quét vừa hoàn tất. Best-effort: lịch sử chỉ để
     hiển thị — lỗi đĩa không được làm đổ lượt quét đã xong."""
     try:
-        line = json.dumps(
-            {
-                "t": "run", "folder": str(folder or ""), "mode": str(mode or ""),
-                "started_at": str(started_at or ""),
-                "finished_at": str(finished_at or ""),
-                "done": int(done), "err": int(err), "skip": int(skip),
-                "found": int(found), "av": str(app_version or ""),
-            },
-            ensure_ascii=False,
-        )
+        event = {
+            "t": "run", "folder": str(folder or ""), "mode": str(mode or ""),
+            "started_at": str(started_at or ""),
+            "finished_at": str(finished_at or ""),
+            "done": int(done), "err": int(err), "skip": int(skip),
+            "found": int(found), "av": str(app_version or ""),
+        }
+        if run_id:
+            event["run_id"] = str(run_id)
         os.makedirs(os.path.dirname(run_history_path()), exist_ok=True)
-        with open(run_history_path(), "a", encoding="utf-8", newline="\n") as f:
-            f.write(line + "\n")
-            f.flush()
-            os.fsync(f.fileno())
-    except (OSError, ValueError, TypeError):
-        pass
+        with _run_history_lease() as acquired:
+            if not acquired:
+                return False
+            rows, damaged = _read_run_history()
+            if damaged:
+                _repair_run_history(rows)
+            duplicate = False
+            for row in rows:
+                if run_id and row.get("run_id") == run_id:
+                    duplicate = True
+                    break
+                if (str(run_id).startswith("legacy-") and not row.get("run_id")
+                        and _root_identity(str(row.get("folder") or "")) == _root_identity(folder)
+                        and row.get("mode") == mode and row.get("started_at") == started_at):
+                    duplicate = True
+                    break
+            writer = AtomicJsonlWriter(run_history_path(), label="run history")
+            try:
+                if not duplicate:
+                    writer.append_line(event)
+                writer.sync()
+            finally:
+                writer.close()
+        return True
+    except (OSError, ValueError, TypeError, WriterPoisonedError):
+        import logging
+        logging.getLogger(__name__).warning(
+            "Không thể ghi lịch sử lượt quét (kết quả quét vẫn được giữ)", exc_info=True,
+        )
+        return False
 
 
 def run_history_for_folder(folder: str) -> list[dict]:
@@ -1879,27 +1970,24 @@ def run_history_for_folder(folder: str) -> list[dict]:
         want = _root_identity(folder)
     except (OSError, ValueError):
         return []
-    out: list[dict] = []
     try:
-        with open(run_history_path(), encoding="utf-8") as f:
-            for raw in f:
-                raw = raw.strip()
-                if not raw:
-                    continue
-                try:
-                    ev = json.loads(raw)
-                except ValueError:
-                    continue
-                if not isinstance(ev, dict) or ev.get("t") != "run":
-                    continue
-                try:
-                    if _root_identity(str(ev.get("folder") or "")) != want:
-                        continue
-                except (OSError, ValueError):
-                    continue
-                out.append(ev)
+        rows, _damaged = _read_run_history()
     except OSError:
         return []
+    out = []
+    seen = set()
+    for ev in rows:
+        try:
+            if _root_identity(str(ev.get("folder") or "")) != want:
+                continue
+        except (OSError, ValueError):
+            continue
+        run_id = str(ev.get("run_id") or "")
+        if run_id:
+            if run_id in seen:
+                continue
+            seen.add(run_id)
+        out.append(ev)
     out.sort(key=lambda e: str(e.get("started_at") or ""), reverse=True)
     return out
 

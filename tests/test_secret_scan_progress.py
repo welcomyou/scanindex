@@ -938,3 +938,152 @@ def test_run_history_append_read_and_clear(tmp_path) -> None:
     # Xóa lịch sử quét dọn CẢ sổ đợt hoàn tất (tiền tố secret_scan_).
     assert ssp.clear_all() > 0
     assert ssp.run_history_for_folder(folder_a) == []
+
+
+def _append_history(folder=FOLDER, *, run_id="first"):
+    return ssp.append_run_history(
+        folder, "fast", "2026-12-04T10:00:00", "2026-12-04T10:01:00",
+        1, 0, 0, 1, VER, run_id=run_id,
+    )
+
+
+@pytest.mark.parametrize("tail", [b'{"t":', b'{"folder":"\xe1', b'{broken\n', b'\xe1\n'])
+def test_run_history_repairs_tail_and_preserves_valid_records(tail):
+    assert _append_history()
+    path = Path(ssp.run_history_path())
+    damaged = path.read_bytes() + tail
+    path.write_bytes(damaged)
+    assert [r["run_id"] for r in ssp.run_history_for_folder(FOLDER)] == ["first"]
+    assert _append_history(run_id="second")
+    assert {r["run_id"] for r in ssp.run_history_for_folder(FOLDER)} == {"first", "second"}
+    assert any(p.read_bytes() == damaged for p in path.parent.glob(path.name + ".corrupt-*"))
+    assert path.read_bytes().endswith(b"\n")
+    for raw in path.read_bytes().splitlines():
+        json.loads(raw.decode("utf-8"))
+
+
+def test_run_history_recovers_valid_lines_after_old_utf8_corruption():
+    assert _append_history()
+    path = Path(ssp.run_history_path())
+    good_line = path.read_bytes()
+    second_line = good_line.replace(b'"first"', b'"second"')
+    path.write_bytes(good_line + b'{"folder":"\xe1\n' + second_line)
+    assert _append_history(run_id="third")
+    assert {r["run_id"] for r in ssp.run_history_for_folder(FOLDER)} == {"first", "second", "third"}
+
+
+def test_run_history_repair_failure_does_not_append_behind_damage(monkeypatch):
+    assert _append_history()
+    path = Path(ssp.run_history_path())
+    damaged = path.read_bytes() + b'{"t":'
+    path.write_bytes(damaged)
+
+    def fail_replace(*args):
+        raise OSError("injected history repair failure")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(ssp.os, "replace", fail_replace)
+        assert not _append_history(run_id="second")
+    assert path.read_bytes() == damaged
+    assert _append_history(run_id="second")
+    assert {r["run_id"] for r in ssp.run_history_for_folder(FOLDER)} == {"first", "second"}
+
+
+def test_run_history_publish_is_idempotent_and_distinguishes_same_second_runs():
+    assert _append_history()
+    original = Path(ssp.run_history_path()).read_bytes()
+    assert _append_history()
+    assert Path(ssp.run_history_path()).read_bytes() == original
+    assert _append_history(run_id="second")
+    rows = ssp.run_history_for_folder(FOLDER)
+    assert len(rows) == 2
+    assert len({r["started_at"] for r in rows}) == 1
+
+
+@pytest.mark.parametrize("old_header", [False, True])
+def test_run_id_survives_replay_and_compaction(old_header):
+    prog = _make()
+    prog.save()
+    identity = prog.run_id
+    prog.close()
+    if old_header:
+        path = Path(ssp.journal_path(FOLDER, "fast"))
+        header = json.loads(path.read_text(encoding="utf-8"))
+        header.pop("rid")
+        path.write_text(json.dumps(header) + "\n", encoding="utf-8")
+    loaded = ssp.SecretScanProgress.load(FOLDER, "fast")
+    try:
+        if old_header:
+            assert loaded.run_id.startswith("legacy-")
+            identity = loaded.run_id
+        assert loaded.run_id == identity
+        loaded._compact()
+    finally:
+        loaded.close()
+    again = ssp.SecretScanProgress.load(FOLDER, "fast")
+    try:
+        assert again.run_id == identity
+    finally:
+        again.close()
+    fresh = _make()
+    try:
+        assert fresh.run_id != identity
+    finally:
+        fresh.close()
+
+
+def test_legacy_completion_can_be_retried_without_duplicate_history():
+    assert _append_history(run_id="")
+    assert _append_history(run_id="legacy-stable-id")
+    assert len(ssp.run_history_for_folder(FOLDER)) == 1
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows process locks")
+def test_history_append_waits_for_prune_and_preserves_new_record(monkeypatch):
+    from contextlib import contextmanager
+
+    assert _append_history()
+    path = ssp.run_history_path()
+    stale = time.time() - 40 * 86400
+    os.utime(path, (stale, stale))
+    real_mtime, real_lease = os.path.getmtime, ssp._cleanup_lease
+    blocked = threading.Event()
+    published = []
+    writer = None
+
+    @contextmanager
+    def observe_lease(candidate):
+        with real_lease(candidate) as acquired:
+            if threading.current_thread() is writer and not acquired:
+                blocked.set()
+            yield acquired
+
+    def mtime(candidate):
+        nonlocal writer
+        observed = real_mtime(candidate)
+        if candidate == path and writer is None:
+            writer = threading.Thread(target=lambda: published.append(_append_history(run_id="second")))
+            writer.start()
+            assert blocked.wait(3)
+        return observed
+
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(ssp, "_cleanup_lease", observe_lease)
+            fault.setattr(ssp.os.path, "getmtime", mtime)
+            assert ssp.prune_stale() == 1
+            writer.join(5)
+        assert not writer.is_alive()
+        assert published == [True]
+        assert [r["run_id"] for r in ssp.run_history_for_folder(FOLDER)] == ["second"]
+    finally:
+        if writer is not None:
+            writer.join(5)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows process locks")
+def test_concurrent_history_publishers_keep_all_runs():
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda i: _append_history(run_id=f"run-{i}"), range(12)))
+    assert all(results)
+    assert {r["run_id"] for r in ssp.run_history_for_folder(FOLDER)} == {f"run-{i}" for i in range(12)}
