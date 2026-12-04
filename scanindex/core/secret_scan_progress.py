@@ -1828,6 +1828,82 @@ def journal_headers_for_folder(folder: str) -> list[dict]:
     return out
 
 
+# ---------------------------------------------------------------------------
+# Sổ lịch sử ĐỢT QUÉT HOÀN TẤT (run history)
+# ---------------------------------------------------------------------------
+# Journal bị discard ngay khi lượt hoàn tất sạch (kết quả đã nằm trong
+# registry) nên hộp thoại Tìm tiếp không còn cách nào biết "thư mục này đã
+# có những đợt quét nào, khi nào". Sổ này ghi MỘT dòng mỗi lượt hoàn tất:
+# nhỏ, chỉ đọc khi người dùng bấm Quét với Tìm tiếp. Tên file đặt tiền tố
+# "secret_scan_" để clear_all()/"Xóa lịch sử" và prune_stale() dọn cùng
+# lịch sử quét (30 ngày) mà không cần luật riêng.
+
+RUN_HISTORY_NAME = "secret_scan_run_history.jsonl"
+
+
+def run_history_path() -> str:
+    return os.path.join(progress_dir(), RUN_HISTORY_NAME)
+
+
+def append_run_history(
+    folder: str, mode: str, started_at: str, finished_at: str,
+    done: int, err: int, skip: int, found: int, app_version: str = "",
+) -> None:
+    """Ghi MỘT dòng cho đợt quét vừa hoàn tất. Best-effort: lịch sử chỉ để
+    hiển thị — lỗi đĩa không được làm đổ lượt quét đã xong."""
+    try:
+        line = json.dumps(
+            {
+                "t": "run", "folder": str(folder or ""), "mode": str(mode or ""),
+                "started_at": str(started_at or ""),
+                "finished_at": str(finished_at or ""),
+                "done": int(done), "err": int(err), "skip": int(skip),
+                "found": int(found), "av": str(app_version or ""),
+            },
+            ensure_ascii=False,
+        )
+        os.makedirs(os.path.dirname(run_history_path()), exist_ok=True)
+        with open(run_history_path(), "a", encoding="utf-8", newline="\n") as f:
+            f.write(line + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def run_history_for_folder(folder: str) -> list[dict]:
+    """Các đợt quét HOÀN TẤT đã ghi sổ của ``folder``, mới nhất đầu tiên.
+    (Lượt DỪNG GIỮA CHỪNG không nằm đây — journal của nó còn nguyên và
+    ``journal_headers_for_folder``/hộp thoại Tiếp tục quét đã hiển thị.)"""
+    try:
+        want = _root_identity(folder)
+    except (OSError, ValueError):
+        return []
+    out: list[dict] = []
+    try:
+        with open(run_history_path(), encoding="utf-8") as f:
+            for raw in f:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    ev = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict) or ev.get("t") != "run":
+                    continue
+                try:
+                    if _root_identity(str(ev.get("folder") or "")) != want:
+                        continue
+                except (OSError, ValueError):
+                    continue
+                out.append(ev)
+    except OSError:
+        return []
+    out.sort(key=lambda e: str(e.get("started_at") or ""), reverse=True)
+    return out
+
+
 def prune_stale(max_age_days: int = DEFAULT_MAX_AGE_DAYS) -> int:
     """Remove journal files untouched for max_age_days (and orphan .tmp
     leftovers). Called before each scan start so abandoned states don't

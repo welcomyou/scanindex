@@ -899,3 +899,42 @@ def test_commit_replace_file_no_full_matches_rescan(tmp_path, monkeypatch) -> No
     ]
     assert keywords_old0 == ["TUYỆT MẬT"]
     prog.discard()
+
+
+def test_run_history_append_read_and_clear(tmp_path) -> None:
+    """Sổ đợt quét hoàn tất: ghi/đọc theo thư mục, đúng mode + số liệu,
+    và clear_all() (nút Xóa lịch sử) dọn cả sổ."""
+    folder_a = str(tmp_path / "kho_a")
+    folder_b = str(tmp_path / "kho_b")
+    ssp.append_run_history(
+        folder_a, "thorough10", "2026-12-04T10:00:00",
+        "2026-12-04T10:01:12", 12, 1, 2, 4, "1.1.27",
+    )
+    ssp.append_run_history(
+        folder_a, "fast", "2026-12-04T11:00:00",
+        "2026-12-04T11:00:05", 3, 0, 0, 0, "1.1.27",
+    )
+    ssp.append_run_history(
+        folder_b, "fast", "2026-12-04T09:00:00",
+        "2026-12-04T09:00:03", 5, 0, 1, 1, "1.1.27",
+    )
+
+    rows = ssp.run_history_for_folder(folder_a)
+    assert [r["mode"] for r in rows] == ["fast", "thorough10"], (
+        "mới nhất (started_at lớn hơn) phải đứng trước"
+    )
+    assert rows[1]["done"] == 12 and rows[1]["err"] == 1
+    assert rows[1]["skip"] == 2 and rows[1]["found"] == 4
+    assert rows[1]["av"] == "1.1.27"
+    assert len(ssp.run_history_for_folder(folder_b)) == 1
+
+    if os.name == "nt":
+        # _root_identity dùng normcase — cách viết khác hoa/thường của cùng
+        # thư mục phải ra cùng một định danh.
+        assert len(ssp.run_history_for_folder(folder_a.upper())) == 2
+
+    assert ssp.run_history_for_folder(str(tmp_path / "khong-ton-tai")) == []
+
+    # Xóa lịch sử quét dọn CẢ sổ đợt hoàn tất (tiền tố secret_scan_).
+    assert ssp.clear_all() > 0
+    assert ssp.run_history_for_folder(folder_a) == []
