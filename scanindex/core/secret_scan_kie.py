@@ -212,6 +212,9 @@ class KieCoordinator:
     @staticmethod
     def _key(payload: dict) -> tuple:
         return (
+            # Cancellation belongs to a run. A resumed run may reuse the
+            # same snapshot while the previous native future is still alive.
+            str(payload.get("run_id") or ""),
             os.path.normcase(os.path.abspath(str(payload.get("canonical_path", "")))),
             tuple(sorted(int(o) for o in payload.get("selected_ordinals") or [])),
             str(payload.get("model_fp", "")),
@@ -546,7 +549,9 @@ class KieCoordinator:
                     accepted, refusal = False, "model_missing: ngừng nhận KIE của lượt này"
                 else:
                     existing = self._jobs.get(key)
-                    if existing is not None:
+                    if existing is not None and existing.cancel_result is not None:
+                        accepted, refusal = False, "KIE của lượt này đang hủy"
+                    elif existing is not None:
                         # dedup: một future, nhiều người nhận — job giữ thêm
                         # 1 ref lease của lượt submit này.
                         existing.lease_refs += 1

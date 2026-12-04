@@ -36,6 +36,7 @@ import json
 import os
 import threading
 import time
+from contextlib import contextmanager
 
 STATE_VERSION = 2
 # Journal v1 (do bản phát hành trước ghi) vẫn phải đọc được để nâng cấp.
@@ -88,6 +89,55 @@ class RegistryBusyError(RuntimeError):
     """Khóa single-writer registry bị giữ bởi tiến trình khác (D0) — lượt
     quét chạy KHÔNG cache registry thay vì hai tiến trình cùng ghi/truncate
     một file mà không phối hợp."""
+
+
+class JournalBusyError(RuntimeError):
+    """Khóa owner journal (theo folder/mode) đang thuộc tiến trình khác —
+    KHÔNG được truncate/ghi đè journal của người khác; lượt mới phải dừng
+    rõ ràng thay vì coi như không có tiến độ (R3-review)."""
+
+
+class JournalReadError(RuntimeError):
+    """Journal TỒN TẠI nhưng không đọc được (quyền/đĩa lỗi tạm thời) —
+    B1-review: KHÔNG được coi là "không có tiến độ" (caller mà RESTART sẽ
+    ghi đè journal đang chứa tiến độ); trả lỗi để caller dừng rõ ràng."""
+
+
+def _read_jsonl_lines(path: str) -> tuple[list[str] | None, bool]:
+    """Đọc file JSONL theo BYTE, decode TỪNG dòng riêng (R2-review: đọc
+    text-readlines cả file làm UnicodeDecodeError ném ra TRƯỚC khi vòng
+    replay kịp giữ prefix khi đuôi cắt giữa một ký tự tiếng Việt).
+
+    Trả ``(lines, bad_tail)``:
+    - ``lines is None``: thiếu hoặc không đọc được file (caller tự phân
+      loại, không tự coi là "không có tiến độ" khi lỗi đọc);
+    - ``bad_tail=True``: dừng ở dòng hỏng/cắt dở — mọi dòng TRƯỚC đó đã
+      decode hợp lệ. Dòng cuối KHÔNG kết thúc bằng ``\\n`` cũng tính dở:
+      append nối tiếp sẽ dính vào đuôi chưa chốt."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return None, False
+    except OSError:
+        return None, True  # đọc được báo lỗi — không coi như file trống
+    if not raw:
+        return [], False
+    if raw.endswith(b"\n"):
+        chunks = raw.split(b"\n")[:-1]
+        bad_tail = False
+    else:
+        # Ghi dở giữa chừng (crash mid-write): dòng cuối chưa được chốt
+        # bằng \n — bỏ nguyên, chỉ giữ các dòng đã chốt.
+        chunks = raw.split(b"\n")[:-1]
+        bad_tail = True
+    lines: list[str] = []
+    for chunk in chunks:
+        try:
+            lines.append(chunk.decode("utf-8"))
+        except UnicodeDecodeError:
+            return lines, True  # đuôi cắt giữa ký tự UTF-8 — giữ prefix
+    return lines, bad_tail
 
 
 class AtomicJsonlWriter:
@@ -168,7 +218,7 @@ class AtomicJsonlWriter:
     def sync(self) -> None:
         """fsync — mốc durability. Lỗi fsync raise nhưng KHÔNG poison: byte
         chắc chắn đã write() vào nhân OS và tail nguyên vẹn (mọi append đều
-        rollback kiểm chứng), retry fsync là an toàn; durability chỉ được
+        rollback kiểm chứng), retry fsync an toàn; durability chỉ được
         xác nhận khi sync() trả về thành công."""
         with self._lock:
             if self._state == self.POISONED:
@@ -177,6 +227,28 @@ class AtomicJsonlWriter:
                 )
             self._open()
             os.fsync(self._fd)
+
+    def close_fd_only(self) -> None:
+        """Đóng fd nhưng GIỮ nguyên trạng thái sở hữu (khóa writer không bị
+        nhả) — dùng cho compact/rewrite cần os.replace trên file đã đóng mà
+        vẫn giữ quyền single-writer (R3-review: close() đầy đủ nhả khóa và
+        mở cửa cho writer thứ hai giữa hai lần ghi)."""
+        with self._lock:
+            self._close_fd()
+
+    def poison(self, reason: str) -> None:
+        """POISONED chủ động (R2-review: chữa đuôi hỏng THẤT BẠI thì mọi
+        append/save trên đuôi chưa sửa an toàn đều bị từ chối — bản ghi mới
+        nằm sau đoạn hỏng sẽ không bao giờ được replay)."""
+        with self._lock:
+            self._close_fd()
+            self._state = self.POISONED
+            import logging
+
+            logging.getLogger(__name__).error(
+                "[%s] POISONED chủ động: %s (%s)",
+                self._label, reason, self._path,
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -281,6 +353,13 @@ def _journal_key(folder: str, mode: str) -> str:
     ).hexdigest()[:16]
 
 
+def _root_identity(path: str) -> str:
+    """Định danh thư mục gốc — CÙNG MỘT công thức cho key journal, kiểm tra
+    header và mọi phép so root (R5-review: khác cách viết của cùng thư mục
+    không được coi là journal khác)."""
+    return os.path.normcase(os.path.normpath(os.path.abspath(str(path or ""))))
+
+
 def journal_path(folder: str, mode: str) -> str:
     """Đường dẫn journal v2. Tách tên file khỏi bản v1 để bảo vệ downgrade:
     bản cũ load journal lạ trả None rồi TẠO MỚI ghi đè cùng đường dẫn — nếu
@@ -323,10 +402,62 @@ def _backup_corrupt(path: str) -> str | None:
         return None
 
 
+@contextmanager
+def _cleanup_lease(path: str):
+    """Hold the writer's lock throughout cleanup, including the deletion.
+
+    Lock files stay on disk: deleting/recreating one would give concurrent
+    owners different lock identities. Missing locks must also be acquired.
+    """
+    if os.name != "nt":
+        yield True
+        return
+    import msvcrt
+
+    fh = None
+    try:
+        fh = open(path, "a+b")
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        if fh is not None:
+            fh.close()
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        try:
+            if fh is not None:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        try:
+            if fh is not None:
+                fh.close()
+        except OSError:
+            pass
+
+
+def _cleanup_lock_path(path: str) -> str:
+    """Map v1/v2 journals, staging files and backups to one owner key."""
+    directory, name = os.path.split(path)
+    if name.startswith("file_registry"):
+        return os.path.join(directory, "registry.writerlock")
+    stem = name.split(".jsonl", 1)[0]
+    if not stem.endswith("_v2"):
+        stem += "_v2"
+    return os.path.join(directory, stem + ".jsonl.ownerlock")
+
+
 def clear_all() -> int:
     """Delete every scan-progress artefact (resume journals + the global
-    file registry). Used by the screen's "Xóa lịch sử quét" button and
-    safe to call mid-life of the app. Returns the number of files removed."""
+    file registry). Used by the screen's "Xóa lịch sử" button and
+    safe to call mid-life of the app. Returns the number of files removed.
+
+    A4-review: journal/registry đang có owner (khóa giữ bởi tiến trình
+    khác) KHÔNG được xóa — bỏ qua + log, không đếm vào số removed."""
     directory = progress_dir()
     if not os.path.isdir(directory):
         return 0
@@ -335,17 +466,39 @@ def clear_all() -> int:
         from scanindex.core.secret_scan_spool import get_ledger
         get_ledger()  # Refuse deletion while another app owns this storage.
     removed = 0
+    busy_skipped = 0
     try:
         entries = os.listdir(directory)
     except OSError:
         return 0
     for name in entries:
-        if name.startswith(("secret_scan_", "file_registry")):
+        path = os.path.join(directory, name)
+        is_journal = name.startswith("secret_scan_")
+        is_registry = name.startswith("file_registry")
+        if not (is_journal or is_registry):
+            # R2-review hồi quy: KHÔNG đụng file lạ — nhất là
+            # not_secret_marks.json (xác nhận người dùng sống lâu hơn
+            # lịch sử quét) và mọi file khác trong thư mục.
+            continue
+        if name.endswith((".ownerlock", ".writerlock")):
+            # Stable identities, even when currently idle.
+            continue
+        with _cleanup_lease(_cleanup_lock_path(path)) as acquired:
+            if not acquired:
+                busy_skipped += 1
+                continue
             try:
-                os.remove(os.path.join(directory, name))
+                os.remove(path)
                 removed += 1
             except OSError:
                 pass
+    if busy_skipped:
+        import logging
+
+        logging.getLogger(__name__).info(
+            "clear_all: %d file đang bận (có owner) không xóa được",
+            busy_skipped,
+        )
     if os.path.isdir(spool_root):
         from scanindex.core.ocr.direct_engine import cleanup_path_when_idle
         cleanup_path_when_idle(spool_root)
@@ -360,13 +513,24 @@ class SecretScanProgress:
     matches in a list — no per-file sub-dicts.
     """
 
-    def __init__(self, folder: str, mode: str):
+    def __init__(self, folder: str, mode: str, restart_full: bool = False):
         self.folder = folder
         self.mode = mode
+        # P2-review: chính sách của LƯỢT QUÉT — "quét thật toàn bộ" (người
+        # dùng bấm "Quét lại từ đầu") phải SỐNG QUA RESUME: lưu trong header
+        # journal, replay/compact giữ nguyên; không thì lượt dừng rồi tiếp
+        # tục sẽ âm thầm quay lại dùng cache/cửa sổ cho phần còn lại.
+        self.restart_full = bool(restart_full)
         self.started_at = _now()
         self._done: set[str] = set()
         self._errors: dict[str, str] = {}
         self._skipped: dict[str, str] = {}
+        # Review P1 (resume): fingerprint (size, mtime) chụp LÚC COMMIT của
+        # từng file hoàn tất — resume đối chiếu với đĩa để bắt file ĐÃ ĐỔI
+        # sau khi quét xong (registry là tùy chọn: tắt lịch sử thì không có;
+        # nhánh carry/skip của Tìm tiếp không ghi registry "thorough").
+        # rel -> (size, mtime); không có → không rõ, nhường fallback khác.
+        self._done_fp: dict[str, tuple[int, float]] = {}
         # R3-06: matches lưu THEO FILE — bucket key là đường dẫn tuyệt đối
         # đã chuẩn hóa (`_norm_path`). Commit thay thế thay ĐÚNG bucket
         # O(số match mới) thay vì duyệt + chuẩn hóa lại TOÀN BỘ matches tích
@@ -390,6 +554,11 @@ class SecretScanProgress:
         # chờ — restart chỉ resubmit KIE (OCR-call = 0) khi snapshot còn hợp
         # lệ. Bền qua journal event "kspool" (ghi TRƯỚC khi worker thả workdir).
         self._kie_spool: dict[str, dict] = {}
+        # R3-review: khóa owner theo (folder, mode) — một key MỘT writer.
+        # foreign=True khi khóa thuộc tiến trình khác: object chỉ là view
+        # chỉ đọc (writer poisoned — append/save/repair bị từ chối).
+        self._owner_fh = None
+        self.foreign = False
         self._writer = AtomicJsonlWriter(
             journal_path(folder, mode), label="journal"
         )
@@ -433,7 +602,8 @@ class SecretScanProgress:
     # ── lifecycle ─────────────────────────────────────────────────────────
     @classmethod
     def create(
-        cls, folder: str, mode: str, app_version: str = ""
+        cls, folder: str, mode: str, app_version: str = "",
+        *, restart_full: bool = False,
     ) -> "SecretScanProgress":
         """Fresh progress: drop any previous journal for this key, then
         write the header line.
@@ -444,9 +614,20 @@ class SecretScanProgress:
         Windows — truncation guarantees the new run starts from a clean
         state regardless. The legacy v1 file (if any) is also removed so a
         fresh scan does not keep resurrecting the old journal.
+
+        ``restart_full`` (P2-review): chính sách "quét thật toàn bộ" của
+        lượt — ghi bền vào header để resume giữ đúng yêu cầu người dùng.
         """
-        prog = cls(folder, mode)
+        prog = cls(folder, mode, restart_full=restart_full)
         prog.app_version = str(app_version or "")
+        # R3-review: giữ khóa owner TRƯỚC khi truncate/ghi header — busy thì
+        # từ bỏ rõ ràng thay vì ghi đè journal của tiến trình khác.
+        if not prog._acquire_owner():
+            prog.close()
+            raise JournalBusyError(
+                "journal của thư mục này đang được mở bởi một tiến trình "
+                "ScanIndex khác — không thể bắt đầu lượt quét lúc này"
+            )
         prog.discard()
         try:
             os.remove(legacy_journal_path(folder, mode))
@@ -462,6 +643,8 @@ class SecretScanProgress:
         }
         if prog.app_version:
             header["av"] = prog.app_version
+        if prog.restart_full:
+            header["rf"] = 1
         with open(
             journal_path(folder, mode), "w", encoding="utf-8", newline="\n"
         ) as f:
@@ -487,35 +670,73 @@ class SecretScanProgress:
         this rewrite every event appended after a legacy resume would be
         orphaned and the next load would fall back to the stale v1 file
         again, losing the whole session.
+
+        R3-review: giữ khóa owner của key TRƯỚC replay — khóa thuộc tiến
+        trình khác thì trả về foreign view (chỉ đọc, không repair, mọi ghi
+        bị từ chối); resume/worker phải từ bỏ thay vì đè journal người khác.
         """
-        prog = cls._replay(journal_path(folder, mode), folder, mode)
-        if prog is None:
-            prog = cls._replay(legacy_journal_path(folder, mode), folder, mode)
-            if prog is not None:
+        probe = cls(folder, mode)
+        foreign = not probe._acquire_owner()
+        allow_repair = not foreign
+        prog = None
+        try:
+            prog = cls._replay(journal_path(folder, mode), folder, mode,
+                               allow_repair=allow_repair)
+            legacy = prog is None
+            if legacy:
+                prog = cls._replay(legacy_journal_path(folder, mode), folder, mode,
+                                   allow_repair=allow_repair)
+            if prog is None:
+                return None
+            # Transfer before migration, including its failure/recovery path.
+            prog._owner_fh = probe._owner_fh
+            probe._owner_fh = None
+            prog.foreign = foreign
+            if foreign:
+                prog._writer.poison(
+                    "journal đang thuộc writer khác — view chỉ đọc"
+                )
+            elif legacy:
                 try:
                     prog._compact()  # header + toàn bộ state sang file v2
                 except OSError:
-                    return prog  # ghi hỏng: giữ nguyên v1, lần sau thử lại
+                    # B3-review: migration v1→v2 CHƯA hoàn tất — v2 thiếu
+                    # header nên lần load sau bỏ v2 quay về v1 cũ; append
+                    # thêm bây giờ sẽ ACK record không khôi phục được →
+                    # chặn ghi, giữ nguyên v1 để lần sau migration lại.
+                    prog._writer.poison(
+                        "migration v1→v2 chưa hoàn tất (compact lỗi) — "
+                        "chặn ghi cho tới khi migration lại thành công"
+                    )
+                    return prog
                 try:
                     os.remove(legacy_journal_path(folder, mode))
                 except OSError:
                     pass
-        return prog
+            return prog
+        except BaseException:
+            if prog is not None:
+                prog.close()
+            raise
+        finally:
+            probe._release_owner()
 
     @classmethod
     def _replay(
-        cls, path: str, folder: str, mode: str
+        cls, path: str, folder: str, mode: str,
+        allow_repair: bool = True,
     ) -> "SecretScanProgress | None":
-        try:
-            with open(path, encoding="utf-8") as f:
-                raw_lines = f.readlines()
-        except OSError:
-            return None
+        raw_lines, bad_tail = _read_jsonl_lines(path)
+        if raw_lines is None:
+            if bad_tail:
+                # B1-review: file TỒN TẠI nhưng không đọc được (quyền/đĩa)
+                # — KHÔNG được trả None như không có tiến độ.
+                raise JournalReadError(f"không đọc được journal: {path}")
+            return None  # thiếu file — không có tiến độ là đúng
 
         header: dict | None = None
         prog = cls(folder, mode)
         lines_seen = 0
-        bad_tail = False
         for raw in raw_lines:
             raw = raw.strip()
             if not raw:
@@ -533,28 +754,51 @@ class SecretScanProgress:
                 if (
                     event.get("t") != "h"
                     or event.get("v") not in (STATE_VERSION, _LEGACY_STATE_VERSION)
-                    or event.get("folder") != folder
                     or event.get("mode") != mode
                 ):
                     return None
+                # R5-review: key journal đã normcase/abspath folder — so sánh
+                # header theo CHUỖI NGUYÊN DẠNG trước đây khiến cùng thư mục
+                # viết khác hoa/thường (hoặc đường dẫn tương đối/tuyệt đối)
+                # replay fail → caller coi như không có tiến độ và RESTART
+                # ghi đè. Định danh root bằng CÙNG công thức với key; giữ
+                # folder gốc trong header để hiển thị.
+                try:
+                    header_root = _root_identity(str(event.get("folder") or ""))
+                    wanted_root = _root_identity(str(folder or ""))
+                except (OSError, ValueError):
+                    return None
+                if header_root != wanted_root:
+                    return None
                 header = event
                 prog.app_version = str(header.get("av") or "")
+                prog.restart_full = bool(header.get("rf"))
                 continue
             kind = event.get("t")
             if kind == "f":
                 rel, status = str(event.get("p") or ""), str(event.get("s") or "")
+                fp = event.get("fp")
                 if status == "ok":
                     prog._done.add(rel)
                     prog._errors.pop(rel, None)
                     prog._skipped.pop(rel, None)
+                    if isinstance(fp, list) and len(fp) == 2:
+                        prog._done_fp[rel] = (int(fp[0]), float(fp[1]))
+                    else:
+                        prog._done_fp.pop(rel, None)
                 elif status == "skip":
                     prog._skipped[rel] = str(event.get("e") or "")
                     prog._done.discard(rel)
                     prog._errors.pop(rel, None)
+                    if isinstance(fp, list) and len(fp) == 2:
+                        prog._done_fp[rel] = (int(fp[0]), float(fp[1]))
+                    else:
+                        prog._done_fp.pop(rel, None)
                 elif status == "err":
                     prog._errors[rel] = str(event.get("e") or "")
                     prog._done.discard(rel)
                     prog._skipped.pop(rel, None)
+                    prog._done_fp.pop(rel, None)
             elif kind == "m" and isinstance(event.get("d"), dict):
                 prog._match_bucket_append([event["d"]])
             elif kind == "av":
@@ -581,9 +825,22 @@ class SecretScanProgress:
                         prog._kie_spool.pop(rel, None)
             elif kind == "rpf":
                 # Commit thay thế THEO FILE, một dòng nguyên vẹn: file ok +
-                # thay toàn bộ matches của file + bỏ khỏi tập quét lại.
+                # thay toàn bộ matches của file + (khi có) TẬP nghĩa vụ quét
+                # lại sau commit — cùng nhau, không tách event (P1-review
+                # vòng 5: mất rs riêng = mất nghĩa vụ KIE/quét lại).
                 rel = str(event.get("p") or "")
                 abs_norm = str(event.get("a") or "")
+                fp = event.get("fp")
+                if isinstance(fp, list) and len(fp) == 2:
+                    prog._done_fp[rel] = (int(fp[0]), float(fp[1]))
+                elif rel:
+                    prog._done_fp.pop(rel, None)
+                rs = event.get("rs")
+                if isinstance(rs, list):
+                    # Replace-whole-set như event "rs" thường — idempotent.
+                    prog.rescan_pending = {
+                        str(r) for r in rs if str(r or "").strip()
+                    }
                 new_dicts = [
                     d for d in event.get("m") or [] if isinstance(d, dict)
                 ]
@@ -591,8 +848,13 @@ class SecretScanProgress:
                     prog._done.add(rel)
                     prog._errors.pop(rel, None)
                     prog._skipped.pop(rel, None)
-                    prog.rescan_pending.discard(rel)
-                    prog.rescan_pending.discard(os.path.normcase(rel))
+                    if not isinstance(rs, list):
+                        # rpf KHÔNG mang rs (cache-final / journal cũ): file
+                        # hết nghĩa vụ quét lại như semantics cũ. Có rs thì
+                        # tập phía trên đã là trạng thái sau commit — giữ
+                        # nguyên, discard ở đây sẽ xóa mất nghĩa vụ tạm.
+                        prog.rescan_pending.discard(rel)
+                        prog.rescan_pending.discard(os.path.normcase(rel))
                 if abs_norm:
                     prog._match_bucket_replace(abs_norm, new_dicts)
                 elif rel:
@@ -614,6 +876,15 @@ class SecretScanProgress:
         prog.started_at = str(header.get("started_at") or prog.started_at)
         prog._lines_at_compact = lines_seen
         if bad_tail:
+            if not allow_repair:
+                # R3-review: journal đang thuộc writer khác — view chỉ đọc
+                # KHÔNG tự repair (sửa file của người khác). Caller phải từ
+                # chối dùng object này để ghi.
+                prog._writer.poison(
+                    "journal có đuôi hỏng nhưng đang thuộc writer khác — "
+                    "view chỉ đọc, không repair"
+                )
+                return prog
             # Tự chữa (D0: backup file hỏng trước): ghi đè lại file chỉ với
             # phần dữ liệu đọc được, nếu không mọi sự kiện ghi thêm sau này
             # sẽ nằm sau dòng hỏng và không bao giờ được replay nữa.
@@ -621,11 +892,61 @@ class SecretScanProgress:
                 _backup_corrupt(journal_path(folder, mode))
                 prog._compact()
             except OSError:
-                pass
+                # R2-review: chữa THẤT BẠI → đuôi hỏng vẫn trên đĩa; append/
+                # save thêm sẽ nằm sau đoạn hỏng và bị bỏ khi reload — chỉ
+                # đọc hoặc poisoned, không ACK kết quả mới.
+                prog._writer.poison(
+                    "journal có đuôi hỏng chưa chữa được (compact lỗi)"
+                )
         return prog
 
     def close(self) -> None:
         self._writer.close()
+        self._release_owner()
+
+    # -- khóa owner theo key (R3-review) ------------------------------------
+    # Registry có khóa single-writer toàn app; journal trước đây KHÔNG có
+    # khóa theo (folder, mode) — hai instance cùng key ghi đè journal của
+    # nhau (probe: a.pdf của owner 1 mất khi owner 2 create + lưu b.pdf).
+    _OWNER_LOCK_SUFFIX = ".ownerlock"
+
+    def _owner_lock_path(self) -> str:
+        return journal_path(self.folder, self.mode) + self._OWNER_LOCK_SUFFIX
+
+    def _acquire_owner(self) -> bool:
+        """Thử giữ khóa owner của key. False = tiến trình khác đang giữ —
+        caller phải coi object là foreign (chỉ đọc) hoặc từ bỏ."""
+        if os.name != "nt":
+            return True  # nền không Windows: bỏ qua (dev/linux)
+        import msvcrt
+
+        path = self._owner_lock_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fh = open(path, "a+b")
+        try:
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            fh.close()
+            return False
+        self._owner_fh = fh
+        return True
+
+    def _release_owner(self) -> None:
+        if self._owner_fh is None:
+            return
+        try:
+            import msvcrt
+
+            self._owner_fh.seek(0)
+            msvcrt.locking(self._owner_fh.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        finally:
+            try:
+                self._owner_fh.close()
+            except OSError:
+                pass
+            self._owner_fh = None
 
     @property
     def poisoned(self) -> bool:
@@ -639,11 +960,18 @@ class SecretScanProgress:
         RAM (RAM là hợp nhất nhất quán của mọi state đã chốt — event ghi dở
         trên đĩa bị bỏ khi viết lại) + backup file hỏng. CHỈ gọi khi không
         producer nào đang append (owner giữ state_lock)."""
+        if self.foreign or (os.name == "nt" and self._owner_fh is None):
+            return False
         return self._writer.recover(self._compact)
 
     def discard(self) -> None:
-        """Delete the journal — scan no longer resumable."""
-        self.close()
+        """Delete the journal — scan no longer resumable.
+
+        A1-review: chỉ đóng writer fd — KHÔNG nhả owner lock. create() gọi
+        discard NGAY sau khi _acquire_owner(); close() đầy đủ ở đây từng
+        nhả khóa ngay sau khi vừa lấy, mở cửa cho writer thứ hai suốt vòng
+        đời create."""
+        self._writer.close()
         path = journal_path(self.folder, self.mode)
         for candidate in (
             path,
@@ -656,22 +984,42 @@ class SecretScanProgress:
                 pass
 
     # ── mutation ──────────────────────────────────────────────────────────
-    def record_file(self, rel_path: str, status: str, error: str = "") -> None:
+    def record_file(
+        self, rel_path: str, status: str, error: str = "",
+        fp: tuple[int, float] | None = None,
+    ) -> None:
+        """``fp`` = fingerprint (size, mtime) của NỘI DUNG đã quét — chỉ có
+        ý nghĩa cho "ok"/"skip" (resume dùng đối chiếu file đổi); err không
+        chốt kết luận nên không giữ fp."""
         if status == "ok":
             self._done.add(rel_path)
             self._errors.pop(rel_path, None)
             self._skipped.pop(rel_path, None)
+            if fp is not None:
+                self._done_fp[rel_path] = (int(fp[0]), float(fp[1]))
+            else:
+                self._done_fp.pop(rel_path, None)
         elif status == "skip":
             self._skipped[rel_path] = error
             self._done.discard(rel_path)
             self._errors.pop(rel_path, None)
+            # Review P1: skip cũng giữ fp — file "hỏng" được SỬA/THAY nội
+            # dung thì resume phải phát hiện được (fp lệch) và quét lại,
+            # không bỏ qua oan mãi. fp None = không có mốc (tin skip như cũ).
+            if fp is not None:
+                self._done_fp[rel_path] = (int(fp[0]), float(fp[1]))
+            else:
+                self._done_fp.pop(rel_path, None)
         else:
             self._errors[rel_path] = error
             self._done.discard(rel_path)
             self._skipped.pop(rel_path, None)
+            self._done_fp.pop(rel_path, None)
         event: dict = {"t": "f", "p": rel_path, "s": status}
         if error:
             event["e"] = error
+        if fp is not None and status in ("ok", "skip"):
+            event["fp"] = [int(fp[0]), float(fp[1])]
         self._append_line(event)
 
     def record_matches(self, match_dicts: list[dict]) -> None:
@@ -772,7 +1120,9 @@ class SecretScanProgress:
         return removed
 
     def commit_replace_file(
-        self, rel: str, abs_norm: str, match_dicts: list[dict]
+        self, rel: str, abs_norm: str, match_dicts: list[dict],
+        fp: tuple[int, float] | None = None,
+        rescan_pending: list[str] | set[str] | None = None,
     ) -> None:
         """Commit thay thế kết quả THEO FILE bằng đúng MỘT dòng journal.
 
@@ -781,6 +1131,16 @@ class SecretScanProgress:
         cắt dở vì mất điện — giữ nguyên kết quả cũ và file vẫn còn trong
         tập quét lại. KHÔNG dùng cho kết quả lỗi/hủy/skip: những trường
         hợp đó giữ nguyên hàng cũ và trạng thái chưa cập nhật.
+
+        ``fp`` = fingerprint của nội dung vừa quét — resume đối chiếu để
+        requeue file đã đổi (review P1; thiếu fp → không có mốc so).
+
+        ``rescan_pending`` (P1-review vòng 5): TẬP nghĩa vụ quét lại TOÀN
+        BỘ SAU khi commit file này — nhúng vào CÙNG dòng rpf với kết quả.
+        Caller truyền None khi kết quả là cache-final; truyền tập mới khi
+        kết quả tạm cần nghĩa vụ retry. Ghi tách rpf/rs trước đây để khe
+        crash giữa hai lần append: mất rs = mất nghĩa vụ KIE/quét lại,
+        kết quả tạm vào cache như kết luận cuối.
 
         R3-06: thay ĐÚNG bucket của file (O(số match mới), chuẩn hóa path
         MỘT lần cho từng match mới) thay vì duyệt + chuẩn hóa TOÀN BỘ
@@ -791,10 +1151,23 @@ class SecretScanProgress:
         self._done.add(rel)
         self._errors.pop(rel, None)
         self._skipped.pop(rel, None)
-        # Bỏ cả dạng normcase: journal do bản bị lỗi chuẩn hóa có thể đang
-        # giữ rel chữ thường cho đúng file này (tên trên đĩa có chữ HOA).
-        self.rescan_pending.discard(rel)
-        self.rescan_pending.discard(os.path.normcase(rel))
+        if fp is not None:
+            self._done_fp[rel] = (int(fp[0]), float(fp[1]))
+        else:
+            self._done_fp.pop(rel, None)
+        if rescan_pending is not None:
+            # Tập do caller tính TRƯỚC commit là TRẠNG THÁI SAU COMMIT (gồm
+            # rel khi kết quả tạm, không gồm khi cache-final) — dùng nguyên,
+            # KHÔNG chạy discard dưới nếu không kết quả tạm bị tự xóa mất.
+            self.rescan_pending = {
+                str(r) for r in rescan_pending if str(r or "").strip()
+            }
+        else:
+            # Bỏ cả dạng normcase: journal do bản bị lỗi chuẩn hóa có thể
+            # đang giữ rel chữ thường cho đúng file này (tên trên đĩa có
+            # chữ HOA). Nhánh cache-final: file hết nghĩa vụ quét lại.
+            self.rescan_pending.discard(rel)
+            self.rescan_pending.discard(os.path.normcase(rel))
         if abs_norm:
             self._match_bucket_replace(abs_norm, match_dicts)
         else:
@@ -810,9 +1183,12 @@ class SecretScanProgress:
                     kept[key] = bucket2
             self._matches_by_file = kept
             self._match_bucket_append(match_dicts)
-        self._append_line(
-            {"t": "rpf", "p": rel, "a": abs_norm, "m": list(match_dicts)}
-        )
+        event: dict = {"t": "rpf", "p": rel, "a": abs_norm, "m": list(match_dicts)}
+        if fp is not None:
+            event["fp"] = [int(fp[0]), float(fp[1])]
+        if rescan_pending is not None:
+            event["rs"] = sorted(self.rescan_pending)
+        self._append_line(event)
 
     def save(self) -> None:
         """fsync the journal (power-cut durable up to the last event),
@@ -836,6 +1212,18 @@ class SecretScanProgress:
         kế thừa/đóng dấu version khi nâng cấp lịch sử quét (R4)."""
         return set(self._done)
 
+    def done_fingerprint(self, rel_path: str) -> tuple[int, float] | None:
+        """Fingerprint (size, mtime) của nội dung đã quét chốt trong journal
+        cho một file done/skip, hoặc None khi không có mốc (journal bản cũ,
+        stat lỗi lúc commit)."""
+        return self._done_fp.get(str(rel_path or ""))
+
+    def matches_for_file(self, abs_norm_path: str) -> list[dict]:
+        """Dòng mật của ĐÚNG một file (key = đường dẫn tuyệt đối đã chuẩn hóa
+        — cùng chuẩn với ``commit_replace_file``). Bản copy để caller sửa an
+        toàn; phục vụ đối chiếu/phục hồi registry từ journal (review P1)."""
+        return list(self._matches_by_file.get(str(abs_norm_path or ""), []))
+
     def stats(self) -> tuple[int, int, int, int]:
         """(done, error, skipped, found) counts for the resume prompt."""
         return (
@@ -857,7 +1245,16 @@ class SecretScanProgress:
         keep appending. Closes the handle first — os.replace() on a file that
         is open for writing fails on Windows. Flush + fsync tạm TRƯỚC khi
         replace: snapshot phải xuống đĩa thật rồi mới công bố."""
-        self.close()
+        if self.foreign:
+            # R3-review: view chỉ đọc không được rewrite journal của writer
+            # khác (close() còn nhả owner-lock của họ).
+            raise WriterPoisonedError(
+                "foreign view — không được compact/repair journal của "
+                "writer khác"
+            )
+        # A2-review: chỉ đóng writer fd (os.replace cần file đóng) — KHÔNG
+        # gọi close() đầy đủ vì nó nhả owner lock giữa vòng đời object.
+        self._writer.close()
         path = journal_path(self.folder, self.mode)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + ".tmp"
@@ -871,6 +1268,8 @@ class SecretScanProgress:
             }
             if self.app_version:
                 header["av"] = self.app_version
+            if self.restart_full:
+                header["rf"] = 1
             f.write(json.dumps(header, ensure_ascii=False) + "\n")
             # State phiên bản/migration/quét lại PHẢI sống sót qua compact —
             # các event rpf đã được gập vào trạng thái final nên không ghi lại.
@@ -889,9 +1288,15 @@ class SecretScanProgress:
                     )
                     + "\n"
                 )
-            # D2: nghĩa vụ KIE-only sống sót qua compact (các file còn pending).
+            # D2/R4-review: nghĩa vụ KIE-only sống sót qua compact — dùng
+            # CÙNG predicate với kie_spool_pending()/GC (file done nhưng
+            # còn rescan_pending hoặc metadata_applied=False VẪN cần
+            # descriptor để resume KIE-only không phải OCR lại). Predicate
+            # "rel in done/skip → drop" của bản cũ mất descriptor cho file
+            # done-đang-chờ-quét-lại.
+            kie_pending_compact = self.kie_spool_pending()
             for rel in sorted(self._kie_spool):
-                if rel in self._done or rel in self._skipped:
+                if rel not in kie_pending_compact:
                     continue
                 f.write(
                     json.dumps(
@@ -901,9 +1306,12 @@ class SecretScanProgress:
                     + "\n"
                 )
             for rel in sorted(self._done):
+                event = {"t": "f", "p": rel, "s": "ok"}
+                fp = self._done_fp.get(rel)
+                if fp is not None:
+                    event["fp"] = [int(fp[0]), float(fp[1])]
                 f.write(
-                    json.dumps({"t": "f", "p": rel, "s": "ok"}, ensure_ascii=False)
-                    + "\n"
+                    json.dumps(event, ensure_ascii=False) + "\n"
                 )
             for rel, error in sorted(self._errors.items()):
                 event: dict = {"t": "f", "p": rel, "s": "err"}
@@ -914,6 +1322,9 @@ class SecretScanProgress:
                 event = {"t": "f", "p": rel, "s": "skip"}
                 if reason:
                     event["e"] = reason
+                fp_skip = self._done_fp.get(rel)
+                if fp_skip is not None:
+                    event["fp"] = [int(fp_skip[0]), float(fp_skip[1])]
                 f.write(json.dumps(event, ensure_ascii=False) + "\n")
             flat_matches = self.matches  # view phẳng — flatten đúng 1 lần
             for match_dict in flat_matches:
@@ -994,13 +1405,28 @@ class FileRegistry:
                 "registry: khóa single-writer bị giữ bởi tiến trình khác — "
                 "chạy KHÔNG cache registry (lookup vẫn đọc snapshot cũ)"
             )
-        try:
-            with open(registry_path(), encoding="utf-8") as f:
-                raw_lines = f.readlines()
-        except OSError:
-            return reg
+        # R2-review: đọc theo BYTE, decode từng dòng riêng — đuôi cắt giữa
+        # ký tự UTF-8 trước đây làm readlines() ném UnicodeDecodeError xuyên
+        # qua loader (không phải OSError nên không được bắt ở caller).
+        raw_lines, bad_tail = _read_jsonl_lines(registry_path())
+        if raw_lines is None:
+            if bad_tail:
+                # B2-review: registry TỒN TẠI nhưng không đọc được — không
+                # được trở thành rỗng writable (append + compact sẽ ghi đè
+                # snapshot chứa các entry chưa đọc được). Chặn ghi + rewrite.
+                reg._readonly = True
+                reg._writer.poison(
+                    "registry không đọc được — chặn ghi/rewrite kho cũ"
+                )
+                import logging
+
+                logging.getLogger(__name__).warning(
+                    "registry không đọc được — chạy KHÔNG cache, không ghi "
+                    "để bảo vệ snapshot cũ trên đĩa"
+                )
+                return reg
+            return reg  # thiếu file — registry mới, writable là đúng
         lines_seen = 0
-        bad_tail = False
         for raw in raw_lines:
             raw = raw.strip()
             if not raw:
@@ -1031,7 +1457,15 @@ class FileRegistry:
                 else:
                     reg._inherited.discard(key)
         reg._lines_at_compact = lines_seen
-        if bad_tail:
+        if bad_tail and reg._readonly:
+            # A3-review: khóa thuộc writer khác → quyền ĐỌC không cấp quyền
+            # chữa file — backup/rewrite sẽ sửa registry của owner đang ghi.
+            import logging
+
+            logging.getLogger(__name__).info(
+                "registry readonly — bỏ qua repair đuôi hỏng của writer khác"
+            )
+        elif bad_tail:
             # Tự chữa như SecretScanProgress.load — backup file hỏng rồi cắt
             # bỏ đuôi hỏng để các bản ghi thêm sau này vẫn được replay (D0:
             # recovery có kiểm soát phải backup trước khi sửa).
@@ -1039,7 +1473,12 @@ class FileRegistry:
                 _backup_corrupt(registry_path())
                 reg._compact()
             except OSError:
-                pass
+                # R2-review: chữa THẤT BẠI → không được ghi thêm trên đuôi
+                # chưa sửa an toàn (bản ghi mới nằm sau đoạn hỏng sẽ bị bỏ
+                # khi reload) — poisoned cho tới khi recovery có kiểm soát.
+                reg._writer.poison(
+                    "registry có đuôi hỏng chưa chữa được (compact lỗi)"
+                )
         return reg
 
     def lookup(
@@ -1067,6 +1506,37 @@ class FileRegistry:
         if entry_version != version:
             return None
         return list(matches), str(status)
+
+    def lookup_fingerprint(
+        self, path: str, size: int, mtime: float, mode: str
+    ) -> tuple[list[dict], str, str] | None:
+        """(matches, status, version) cho file CHƯA ĐỔI fingerprint, BẤ QUẢ
+        version app — nguồn kế thừa của chế độ "Tìm tiếp": phần trang đã quét
+        bằng bản cũ vẫn tận dụng được, miễn file trên đĩa giữ nguyên (size +
+        mtime khớp). Caller tự so version trả về để thống kê/log. Trả None
+        khi không có entry hoặc file đã đổi."""
+        entry = self._entries.get(self._key(path, mode))
+        if entry is None:
+            return None
+        entry_size, entry_mtime, entry_version, matches = entry[:4]
+        status = entry[4] if len(entry) > 4 else "clean"
+        if entry_size != size or entry_mtime != mtime:
+            return None
+        return list(matches), str(status), str(entry_version)
+
+    def entry_raw(
+        self, path: str, mode: str
+    ) -> tuple[int, float, str, list[dict], str] | None:
+        """(size, mtime, version, matches, status) của entry BẤ KỂ version —
+        phục vụ đối chiếu journal ↔ registry khi resume (review P1: phát hiện
+        entry stale sau crash giữa ghi journal và ghi registry). Không dùng
+        làm cache lookup."""
+        entry = self._entries.get(self._key(path, mode))
+        if entry is None:
+            return None
+        size, mtime, version, matches = entry[:4]
+        status = entry[4] if len(entry) > 4 else "clean"
+        return (int(size), float(mtime), str(version), list(matches), str(status))
 
     def record(
         self,
@@ -1163,6 +1633,11 @@ class FileRegistry:
     def snapshot(self) -> None:
         """Ép ghi toàn bộ registry xuống đĩa: tmp → flush → fsync → replace.
         Bắt buộc sau khi đổi ``_entries`` trực tiếp (bump_versions_exact)."""
+        if self._readonly:
+            # A3-review: khóa thuộc writer khác — không được rewrite kho.
+            raise RegistryBusyError(
+                "registry readonly — không snapshot/rewrite kho của writer khác"
+            )
         self._compact()
 
     def save(self) -> None:
@@ -1190,6 +1665,8 @@ class FileRegistry:
         """Recovery CÓ KIỂM SOÁT của writer registry (D0): rebuild snapshot
         từ RAM + backup file hỏng. CHỈ gọi khi không producer nào đang append
         (owner giữ state_lock)."""
+        if self._readonly:
+            return False  # A3-review: không repair kho của writer khác
         return self._writer.recover(self._compact)
 
     def discard(self) -> None:
@@ -1251,7 +1728,10 @@ class FileRegistry:
         self._appended_lines += 1
 
     def _compact(self) -> None:
-        self.close()
+        # R3-review: chỉ đóng FD (os.replace cần file đóng) — KHÔNG nhả khóa
+        # single-writer; close() đầy đủ ở đây tạo cửa sổ hai-writer giữa hai
+        # lần ghi (owner thứ hai writable ngay sau snapshot).
+        self._writer.close_fd_only()
         path = registry_path()
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + ".tmp"
@@ -1281,6 +1761,73 @@ class FileRegistry:
         self._appended_lines = 0
 
 
+# Các mode_key có journal trong scan_progress — dùng để liệt kê lịch sử
+# theo thư mục mà không phải quét toàn bộ directory (key journal là sha1
+# của (folder, mode) nên đường dẫn tính trước được).
+KNOWN_JOURNAL_MODES = ("fast", "thorough10", "thorough", "thorough_cont")
+
+
+def _read_journal_header(path: str) -> dict | None:
+    """Đọc DÒNG HEADER (t=h) của một file journal — không replay toàn bộ.
+    File thiếu/hỏng/dòng đầu không phải header → None."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                event = json.loads(line)
+                if isinstance(event, dict) and event.get("t") == "h":
+                    return event
+                return None
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def journal_headers_for_folder(folder: str) -> list[dict]:
+    """Lịch sử quét ĐÃ LƯU của một thư mục: header của journal (mọi chế độ,
+    gồm cả legacy v1) khớp đường dẫn. Trả list dict
+    ``{mode, started_at, app_version, version, path, mtime}`` sắp theo mtime
+    giảm dần (lượt mới nhất đầu). Hàm O(số chế độ) — chỉ đọc dòng đầu mỗi
+    file, không đếm stats (bên UI nạp nặng bằng SecretScanProgress.load
+    trong luồng nền khi người dùng muốn xem chi tiết)."""
+    try:
+        folder_norm = os.path.normcase(os.path.abspath(folder or ""))
+    except OSError:
+        return []
+    out: list[dict] = []
+    for mode in KNOWN_JOURNAL_MODES:
+        for path in (journal_path(folder, mode), legacy_journal_path(folder, mode)):
+            header = _read_journal_header(path)
+            if not header:
+                continue
+            try:
+                header_folder = os.path.normcase(
+                    os.path.abspath(str(header.get("folder") or ""))
+                )
+            except OSError:
+                continue
+            if header_folder != folder_norm:
+                continue
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                mtime = 0.0
+            out.append(
+                {
+                    "mode": str(header.get("mode") or mode),
+                    "started_at": str(header.get("started_at") or ""),
+                    "app_version": str(header.get("av") or ""),
+                    "version": int(header.get("v") or 0),
+                    "path": path,
+                    "mtime": mtime,
+                }
+            )
+    out.sort(key=lambda item: item["mtime"], reverse=True)
+    return out
+
+
 def prune_stale(max_age_days: int = DEFAULT_MAX_AGE_DAYS) -> int:
     """Remove journal files untouched for max_age_days (and orphan .tmp
     leftovers). Called before each scan start so abandoned states don't
@@ -1301,17 +1848,15 @@ def prune_stale(max_age_days: int = DEFAULT_MAX_AGE_DAYS) -> int:
         if not (name.endswith(".jsonl") or name.endswith(".jsonl.tmp")):
             continue
         path = os.path.join(directory, name)
-        try:
-            mtime = os.path.getmtime(path)
-        except OSError:
-            continue
-        remove = mtime < cutoff
-        if name.endswith(".tmp"):
-            remove = mtime < tmp_cutoff
-        if remove:
+        with _cleanup_lease(_cleanup_lock_path(path)) as acquired:
+            if not acquired:
+                continue
             try:
-                os.remove(path)
-                removed += 1
+                mtime = os.path.getmtime(path)
+                limit = tmp_cutoff if name.endswith(".tmp") else cutoff
+                if mtime < limit:
+                    os.remove(path)
+                    removed += 1
             except OSError:
                 pass
     return removed
@@ -1326,7 +1871,7 @@ def prune_stale(max_age_days: int = DEFAULT_MAX_AGE_DAYS) -> int:
 # các dòng mật của nó bị chặn. File thay đổi nội dung → dấu hết hiệu lực,
 # dòng hiện lại để người xem xét lại. Tên file cố tình không đặt tiền tố
 # "secret_scan_"/"file_registry" và không dùng đuôi .jsonl để clear_all()
-# ("Xóa lịch sử quét") và prune_stale() không quét mất — xác nhận của
+# ("Xóa lịch sử") và prune_stale() không quét mất — xác nhận của
 # người dùng phải sống lâu hơn lịch sử quét.
 
 NOT_SECRET_MARKS_NAME = "not_secret_marks.json"

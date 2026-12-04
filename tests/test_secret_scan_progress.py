@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 
@@ -55,6 +59,7 @@ def test_skip_state_is_not_retried_on_resume() -> None:
     assert prog.stats() == (1, 1, 2, 0)
 
     prog.save()
+    prog.close()  # R3: nhả khóa owner — load dưới đây không bị foreign
     loaded = ssp.SecretScanProgress.load(FOLDER, "fast")
     assert loaded is not None
     assert loaded.done_files() == {"ok.pdf", "rac.pdf", "trong.pdf"}
@@ -68,6 +73,7 @@ def test_skip_state_is_not_retried_on_resume() -> None:
     loaded.record_file("rac.pdf", "ok")
     assert loaded.done_files() == {"ok.pdf", "rac.pdf", "trong.pdf"}
     assert loaded._skipped == {"trong.pdf": "File rỗng (0 byte)"}
+    loaded.close()
     prog.discard()
     loaded.discard()
 
@@ -427,13 +433,325 @@ def test_clear_all_removes_journal_and_registry() -> None:
     reg.close()
     removed = ssp.clear_all()
 
-    # D0: file KHÓA single-writer (`registry.writerlock`) không phải lịch sử
-    # — không bị "Xóa lịch sử quét" đụng tới (nó tự nhả khi registry close).
-    lock_file = ssp.FileRegistry._WRITER_LOCK_NAME
-    assert removed == len([n for n in before if n != lock_file])
-    assert os.listdir(directory) == [lock_file]
+    # Lock identities must survive cleanup; only the history is removed.
+    locks = {n for n in before if n.endswith((".ownerlock", ".writerlock"))}
+    assert removed == len(before) - len(locks)
+    assert set(os.listdir(directory)) == locks
     assert ssp.SecretScanProgress.load(FOLDER, "fast") is None
     assert ssp.FileRegistry.load().lookup(r"D:\a\c.pdf", 1, 1.0, "fast", VER) is None
+
+
+@pytest.mark.parametrize("tail", [
+    b'{"t":',
+    b'{"keyword":"\xe1',
+    b'{"keyword":"\xe1\n',
+    b'{"t":"r"}',
+    b'{broken\n',
+])
+@pytest.mark.parametrize("repair_fails", [False, True])
+def test_registry_torn_tail_then_positive_update_survives_reload(
+    tmp_path, monkeypatch, tail, repair_fails,
+):
+    source = str(tmp_path / "a.pdf")
+    reg = ssp.FileRegistry.load()
+    reg.record(source, 10, 1.0, "fast", VER, [])
+    reg.save()
+    reg.close()
+    path = Path(ssp.registry_path())
+    damaged = path.read_bytes() + tail
+    path.write_bytes(damaged)
+
+    def fail_compact(self):
+        raise OSError("injected repair failure")
+
+    with monkeypatch.context() as fault:
+        if repair_fails:
+            fault.setattr(ssp.FileRegistry, "_compact", fail_compact)
+        reg = ssp.FileRegistry.load()
+    try:
+        assert reg.lookup(source, 10, 1.0, "fast", VER) == []
+        if repair_fails:
+            assert reg.poisoned
+            assert path.read_bytes() == damaged
+            with pytest.raises(ssp.WriterPoisonedError):
+                reg.record(source, 10, 1.0, "fast", VER, MATCH)
+            assert reg.recover_writer()
+        reg.record(source, 10, 1.0, "fast", VER, MATCH,
+                   status="confirmed_positive")
+        reg.save()
+    finally:
+        reg.close()
+    loaded = ssp.FileRegistry.load()
+    try:
+        assert loaded.lookup_with_status(source, 10, 1.0, "fast", VER) == (
+            MATCH, "confirmed_positive",
+        )
+        assert any(p.read_bytes() == damaged
+                   for p in path.parent.glob(path.name + ".corrupt-*"))
+    finally:
+        loaded.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows owner locks")
+def test_registry_readonly_does_not_repair_torn_tail():
+    owner = ssp.FileRegistry.load()
+    try:
+        owner.record(FOLDER + r"\a.pdf", 1, 1.0, "fast", VER, [])
+        owner.save()
+        owner._writer.close_fd_only()
+        path = Path(ssp.registry_path())
+        damaged = path.read_bytes() + b'{"t":'
+        path.write_bytes(damaged)
+        view = ssp.FileRegistry.load()
+        try:
+            assert view.readonly
+            assert view.lookup(FOLDER + r"\a.pdf", 1, 1.0, "fast", VER) == []
+            assert not view.recover_writer()
+            assert path.read_bytes() == damaged
+            assert not list(path.parent.glob(path.name + ".corrupt-*"))
+        finally:
+            view.close()
+    finally:
+        owner.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows owner locks")
+def test_clear_preserves_registry_staging_and_unrelated_files():
+    owner = ssp.FileRegistry.load()
+    try:
+        owner.record(FOLDER + r"\a.pdf", 1, 1.0, "fast", VER, [])
+        owner.save()
+        directory = Path(ssp.progress_dir())
+        protected = [directory / "file_registry.jsonl.tmp",
+                     directory / "not_secret_marks.json",
+                     directory / "unrelated.json"]
+        for path in protected:
+            path.write_bytes(b"keep")
+        assert ssp.clear_all() == 0
+        assert all(path.read_bytes() == b"keep" for path in protected)
+        assert Path(ssp.registry_path()).exists()
+    finally:
+        owner.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows owner locks")
+@pytest.mark.parametrize("cleaner", ["clear", "prune"])
+@pytest.mark.parametrize("alias", ["journal", "legacy", "tmp"])
+def test_cleanup_preserves_all_aliases_of_active_owner(cleaner, alias):
+    prog = _make()
+    try:
+        path = {
+            "journal": ssp.journal_path(FOLDER, "fast"),
+            "legacy": ssp.legacy_journal_path(FOLDER, "fast"),
+            "tmp": ssp.journal_path(FOLDER, "fast") + ".tmp",
+        }[alias]
+        if alias != "journal":
+            Path(path).write_bytes(b"staging or legacy data")
+        original = Path(path).read_bytes()
+        stale = time.time() - 40 * 86400
+        os.utime(path, (stale, stale))
+        if cleaner == "clear":
+            ssp.clear_all()
+        else:
+            ssp.prune_stale()
+        assert Path(path).read_bytes() == original
+    finally:
+        prog.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows owner locks")
+@pytest.mark.parametrize("kind", ["clear", "prune", "registry"])
+@pytest.mark.parametrize("delete_fails", [False, True])
+def test_cleanup_holds_lease_at_actual_delete_boundary(
+    tmp_path, monkeypatch, kind, delete_fails,
+):
+    if kind == "registry":
+        reg = ssp.FileRegistry.load()
+        reg.record(str(tmp_path / "a.pdf"), 1, 1.0, "fast", VER, [])
+        reg.save()
+        reg.close()
+        target = ssp.registry_path()
+    else:
+        prog = _make()
+        prog.save()
+        prog.close()
+        target = ssp.journal_path(FOLDER, "fast")
+    stale = time.time() - 40 * 86400
+    os.utime(target, (stale, stale))
+    real_remove = os.remove
+    child_states = []
+    code = """
+import json, sys
+from scanindex.core import secret_scan_progress as s
+s.progress_dir = lambda: sys.argv[1]
+obj = s.FileRegistry.load() if sys.argv[3] == 'registry' else s.SecretScanProgress.load(sys.argv[2], 'fast')
+print(json.dumps({'blocked': obj.readonly if sys.argv[3] == 'registry' else obj.foreign}))
+obj.close()
+"""
+
+    def remove(path, *args, **kwargs):
+        if os.path.normcase(str(path)) == os.path.normcase(target):
+            result = subprocess.run(
+                [sys.executable, "-c", code, ssp.progress_dir(), FOLDER, kind],
+                cwd=str(Path(__file__).resolve().parents[1]),
+                capture_output=True, text=True, timeout=15, check=True,
+            )
+            child_states.append(json.loads(result.stdout))
+            if delete_fails:
+                raise OSError("injected delete failure")
+        return real_remove(path, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(ssp.os, "remove", remove)
+        if kind == "prune":
+            assert ssp.prune_stale() == int(not delete_fails)
+        else:
+            assert ssp.clear_all() == int(not delete_fails)
+    assert child_states == [{"blocked": True}]
+    assert os.path.exists(target) is delete_fails
+    # The cleaner also releases its lease after finishing.
+    obj = (ssp.FileRegistry.load() if kind == "registry" else _make())
+    try:
+        assert not (obj.readonly if kind == "registry" else obj.foreign)
+    finally:
+        obj.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows owner locks")
+def test_failed_legacy_migration_recovery_retains_owner(monkeypatch):
+    legacy = Path(ssp.legacy_journal_path(FOLDER, "fast"))
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text(json.dumps({
+        "t": "h", "v": 1, "folder": FOLDER, "mode": "fast",
+    }) + '\n' + json.dumps({"t": "f", "p": "a.pdf", "s": "ok"}) + '\n',
+                      encoding="utf-8")
+
+    def fail_compact(self):
+        raise OSError("injected migration failure")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(ssp.SecretScanProgress, "_compact", fail_compact)
+        prog = ssp.SecretScanProgress.load(FOLDER, "fast")
+    try:
+        assert prog.poisoned
+        assert prog._owner_fh is not None
+        assert prog.recover_writer()
+        foreign = ssp.SecretScanProgress.load(FOLDER, "fast")
+        try:
+            assert foreign.foreign
+            assert not foreign.recover_writer()
+        finally:
+            foreign.close()
+        prog.record_file("b.pdf", "ok")
+        prog.save()
+    finally:
+        prog.close()
+    assert not prog.recover_writer()  # A closed object's RAM has no ownership.
+    loaded = ssp.SecretScanProgress.load(FOLDER, "fast")
+    try:
+        assert not loaded.foreign
+        assert loaded.done_files() == {"a.pdf", "b.pdf"}
+    finally:
+        loaded.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows owner locks")
+def test_load_read_error_releases_probe_owner(monkeypatch):
+    prog = _make()
+    prog.save()
+    prog.close()
+    with monkeypatch.context() as fault:
+        fault.setattr(ssp, "_read_jsonl_lines", lambda path: (None, True))
+        with pytest.raises(ssp.JournalReadError):
+            ssp.SecretScanProgress.load(FOLDER, "fast")
+    loaded = ssp.SecretScanProgress.load(FOLDER, "fast")
+    try:
+        assert loaded is not None and not loaded.foreign
+    finally:
+        loaded.close()
+
+
+def test_kie_same_run_dedup_keeps_single_future(tmp_path):
+    from scanindex.core import secret_scan_kie as sk
+
+    canonical = tmp_path / "canonical.json"
+    canonical.write_text("{}", encoding="utf-8")
+    started, release = threading.Event(), threading.Event()
+    calls, results = [], []
+
+    def job(payload):
+        calls.append(payload)
+        started.set()
+        assert release.wait(10)
+        return {"status": "ready", "fields_by_source": {}}
+
+    coord = sk.KieCoordinator(
+        processes=1, executor_factory=lambda n: ThreadPoolExecutor(max_workers=n),
+        job_fn=job,
+    )
+    payload = {"canonical_path": str(canonical), "selected_ordinals": [1, 0],
+               "model_fp": "same", "run_id": "active"}
+    try:
+        assert coord.submit(payload, results.append)[0]
+        assert started.wait(5)
+        assert coord.submit({**payload, "selected_ordinals": [0, 1]}, results.append)[0]
+        release.set()
+        assert coord.wait_all(timeout=10)
+    finally:
+        release.set()
+        coord.shutdown(wait=True)
+    assert len(calls) == 1
+    assert len(results) == 2
+    assert all(result["status"] == "ready" for result in results)
+
+
+@pytest.mark.parametrize("same_run,credit_full", [(False, False), (True, False), (False, True)])
+def test_kie_cancelled_future_cannot_take_new_subscriber(tmp_path, same_run, credit_full):
+    from scanindex.core import secret_scan_kie as sk
+    from scanindex.core.ocr import direct_engine as de
+
+    canonical = tmp_path / "canonical.json"
+    canonical.write_text("{}", encoding="utf-8")
+    started, release = threading.Event(), threading.Event()
+    calls, old_results, new_results = [], [], []
+
+    def job(payload):
+        calls.append(payload["run_id"])
+        started.set()
+        assert release.wait(10)
+        return {"status": "ready", "fields_by_source": {}}
+
+    coord = sk.KieCoordinator(
+        processes=1, executor_factory=lambda n: ThreadPoolExecutor(max_workers=n),
+        job_fn=job,
+    )
+    old = {"canonical_path": str(canonical), "selected_ordinals": [0],
+           "model_fp": "same", "run_id": "old"}
+    new = {**old, "run_id": "old" if same_run else "resumed"}
+    refused = same_run or credit_full
+    try:
+        assert coord.submit(old, old_results.append)[0]
+        assert started.wait(5)
+        coord.cancel_run("old")
+        if credit_full:
+            coord.max_outstanding = 1
+        accepted, reason = coord.submit(new, new_results.append)
+        assert accepted is not refused
+        if refused:
+            assert reason
+        assert not coord.wait_all(timeout=0.01)
+        assert de._has_live_input_under(de._norm_path_key(str(canonical)))
+        release.set()
+        assert coord.wait_all(timeout=10)
+    finally:
+        release.set()
+        coord.shutdown(wait=True)
+    assert old_results[0]["error_code"] == "cancelled"
+    assert calls == (["old"] if refused else ["old", "resumed"])
+    assert new_results == ([] if refused else [
+        {"status": "ready", "fields_by_source": {}},
+    ])
+    assert not de._has_live_input_under(de._norm_path_key(str(canonical)))
 
 
 # ── R3-01: append registry lỗi phải rollback RAM + cắt dòng ghi dở ────────
