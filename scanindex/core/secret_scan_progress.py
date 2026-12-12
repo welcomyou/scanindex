@@ -1377,14 +1377,19 @@ class FileRegistry:
     failed file is retried on the next scan).
     """
 
-    def __init__(self):
+    def __init__(self, path: str | None = None):
         # key -> (size, mtime, version, matches list)
         self._entries: dict[str, tuple[int, float, str, list[dict]]] = {}
         # Các key được "kế thừa" từ journal bản cũ khi nâng cấp (không phải
         # kết quả quét thật của version này) — chỉ dùng làm nguồn gốc thống
         # kê, không ảnh hưởng lookup.
         self._inherited: set[str] = set()
-        self._writer = AtomicJsonlWriter(registry_path(), label="registry")
+        # Đường dẫn resolved MỘT lần lúc construct: mọi thao tác đĩa
+        # (_compact/discard/khóa/load-backup) đều đi qua self._path để test
+        # có thể cô lập hoàn toàn khỏi registry thật bằng path tường minh
+        # (chỉ vá progress_dir không đủ nếu test bị gọi ngoài pytest).
+        self._path = path or registry_path()
+        self._writer = AtomicJsonlWriter(self._path, label="registry")
         self._writer_lock_fh = None
         # D0: True khi khóa single-writer bị giữ bởi tiến trình khác — mọi
         # record() bị từ chối; lookup vẫn đọc được (fail-safe không cache).
@@ -1401,10 +1406,10 @@ class FileRegistry:
         return os.path.normcase(os.path.abspath(path)) + "\x00" + mode
 
     @classmethod
-    def load(cls) -> "FileRegistry":
+    def load(cls, path: str | None = None) -> "FileRegistry":
         """Replay the registry journal. Missing/corrupt data degrades to
         an empty registry — scanning simply proceeds without cache."""
-        reg = cls()
+        reg = cls(path)
         # D0: khóa single-writer ACQUIRE TRƯỚC khi replay (kể cả khi file
         # chưa tồn tại — registry trống vẫn phải giữ quyền ghi sắp tới).
         try:
@@ -1420,7 +1425,7 @@ class FileRegistry:
         # R2-review: đọc theo BYTE, decode từng dòng riêng — đuôi cắt giữa
         # ký tự UTF-8 trước đây làm readlines() ném UnicodeDecodeError xuyên
         # qua loader (không phải OSError nên không được bắt ở caller).
-        raw_lines, bad_tail = _read_jsonl_lines(registry_path())
+        raw_lines, bad_tail = _read_jsonl_lines(reg._path)
         if raw_lines is None:
             if bad_tail:
                 # B2-review: registry TỒN TẠI nhưng không đọc được — không
@@ -1482,7 +1487,7 @@ class FileRegistry:
             # bỏ đuôi hỏng để các bản ghi thêm sau này vẫn được replay (D0:
             # recovery có kiểm soát phải backup trước khi sửa).
             try:
-                _backup_corrupt(registry_path())
+                _backup_corrupt(reg._path)
                 reg._compact()
             except OSError:
                 # R2-review: chữa THẤT BẠI → không được ghi thêm trên đuôi
@@ -1683,7 +1688,7 @@ class FileRegistry:
 
     def discard(self) -> None:
         self.close()
-        path = registry_path()
+        path = self._path
         for candidate in (path, path + ".tmp"):
             try:
                 os.remove(candidate)
@@ -1701,7 +1706,7 @@ class FileRegistry:
             return  # nền không Windows: bỏ qua (dev/linux), Windows là đích
         import msvcrt
 
-        path = os.path.join(progress_dir(), self._WRITER_LOCK_NAME)
+        path = os.path.join(os.path.dirname(self._path), self._WRITER_LOCK_NAME)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         fh = open(path, "a+b")
         try:
@@ -1744,7 +1749,7 @@ class FileRegistry:
         # single-writer; close() đầy đủ ở đây tạo cửa sổ hai-writer giữa hai
         # lần ghi (owner thứ hai writable ngay sau snapshot).
         self._writer.close_fd_only()
-        path = registry_path()
+        path = self._path
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:

@@ -645,7 +645,11 @@ def test_excel_old_8col_file_roundtrip_consistent(tmp_path) -> None:
 
 def test_registry_bump_benchmark_300k(tmp_path) -> None:
     paths = [f"D:\\kho\\f{i:06d}.pdf" for i in range(300_000)]
-    reg = ssp.FileRegistry()
+    # Cô lập TƯỜNG MINH bằng path tường minh (không phụ thuộc autouse fixture
+    # — benchmark từng ghi 300k entry vào registry THẬT của app khi chạy
+    # ngoài pytest/fixture thiếu). Khóa single-writer cũng theo dirname path.
+    reg_path = str(tmp_path / "scan_progress" / "file_registry.jsonl")
+    reg = ssp.FileRegistry(path=reg_path)
     for i, p in enumerate(paths):
         reg._entries[reg._key(p, "fast")] = (1, 2.0, OLD_VERSION, [])
     reg._lines_at_compact = 1
@@ -655,9 +659,10 @@ def test_registry_bump_benchmark_300k(tmp_path) -> None:
     reg.snapshot()
     bump_secs = time.perf_counter() - t0
     assert changed == 300_000
+    reg.close()
 
     t1 = time.perf_counter()
-    reg2 = ssp.FileRegistry.load()
+    reg2 = ssp.FileRegistry.load(path=reg_path)
     load_secs = time.perf_counter() - t1
     sample = reg2._entries[reg2._key(paths[0], "fast")]
     assert sample[2] == NEW_VERSION

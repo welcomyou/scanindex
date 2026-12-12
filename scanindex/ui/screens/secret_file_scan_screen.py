@@ -19,7 +19,15 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
 
-from PySide6.QtCore import QRect, QSignalBlocker, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import (
+    QEventLoop,
+    QRect,
+    QSignalBlocker,
+    Qt,
+    QTimer,
+    QUrl,
+    Signal,
+)
 from PySide6.QtGui import QColor, QDesktopServices, QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -37,6 +45,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
+    QProgressDialog,
     QPushButton,
     QSplitter,
     QStackedWidget,
@@ -82,6 +91,9 @@ _DOC_NATIVE_FIRST_PAGE_LINE_LIMIT = 70
 # DPI cho riêng chức năng tìm văn bản mật. Dấu MẬT/TỐI MẬT/TUYỆT MẬT là stamp
 # lớn, font to → 200 DPI là đủ để nhận diện, nhanh hơn 240 DPI của engine chung.
 _SECRET_SCAN_DPI = 200
+# Số dòng kết quả cũ tối đa chèn ĐỒNG BỘ khi resume; vượt ngưỡng thì chèn theo
+# lô qua _restore_tick để luồng UI không bị khóa (xem _start_scan_worker).
+_RESTORE_CHUNK = 200
 
 
 # Alias (KHÔNG subclass) — engine bắt `CoreScanCancelled` để truyền nguyên
@@ -220,9 +232,21 @@ def _iter_supported_files(folder: str) -> Iterable[str]:
                 yield os.path.join(root, name)
 
 
+# Tên thư mục làm việc per-file phải gọn hơn giới hạn MAX_PATH 260 của
+# Windows: kho dữ liệu thật (D:\ShareData) đặt tên file theo TIÊU ĐỀ văn bản
+# (150–250+ ký tự) — ghép với <app>\temp\secret_scan_<ts>\<idx>_ là tràn
+# 260, os.makedirs rơi WinError 3/206 và HÀNG NGHÌN file lỗi tức thời mỗi
+# lượt quét tiếp (sự cố thật 12/12). Giới hạn + hash 8 ký tự giữ tính duy nhất.
+_SAFE_NAME_MAX = 80
+
+
 def _safe_name(text: str) -> str:
     value = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", text).strip(" .")
-    return value or "file"
+    value = value or "file"
+    if len(value) <= _SAFE_NAME_MAX:
+        return value
+    suffix = hashlib.sha1(value.encode("utf-8", "replace")).hexdigest()[:8]
+    return value[:_SAFE_NAME_MAX].rstrip(" .") + "-" + suffix
 
 
 def _windows_font_path() -> str | None:
@@ -4256,6 +4280,19 @@ class SecretFileScanScreen(ScreenContent):
         self._visible_result_rows = 0
         self._pending_status: str | None = None
         self._pending_progress: tuple[int, int] | None = None
+        # Buffer log từng file của worker (coalesce): 1 phát signal / tick
+        # thay vì 1 phát / file — với lượt quét 500k file, hàng đợi signal
+        # từng phình vô hạn và đè chết vòng lặp sự kiện UI.
+        self._pending_file_logs: list[tuple[str, str]] = []
+        # Khôi phục kết quả cũ (resume) THEO LÔ qua timer: chèn vài trăm dòng
+        # mỗi tick để vòng lặp sự kiện vẫn thở —restore đồng bộ từng dòng
+        # trên luồng UI từng làm cửa sổ "not responding" nhiều phút.
+        self._restore_queue: list[dict] = []
+        self._restore_done = 0
+        self._restore_timer = QTimer(self)
+        self._restore_timer.setInterval(40)
+        self._restore_timer.timeout.connect(self._restore_tick)
+        self._restore_start_args: tuple | None = None
         self._feedback_timer = QTimer(self)
         self._feedback_timer.setSingleShot(True)
         self._feedback_timer.setInterval(100)
@@ -5034,10 +5071,30 @@ class SecretFileScanScreen(ScreenContent):
             logging.getLogger(__name__).exception("Không khởi động được lượt quét")
             self._set_status("Không khởi động được lượt quét — xem log")
 
-    def _start_scan_worker(self, folder, first_page_only, decision, mode_key, page_limit):
+    def _start_scan_worker(
+        self,
+        folder,
+        first_page_only,
+        decision,
+        mode_key,
+        page_limit,
+        use_history=None,
+    ):
         self._busy = True
         self._cancel_event.clear()
         self._reset_results()
+        self._stop_restore()
+        if use_history is None:
+            # Đọc checkbox NGAY TRÊN LUỒNG UI (nơi hàm này chạy) — worker
+            # đọc QWidget từ thread khác là hành vi không xác định.
+            use_history = self.history_checkbox.isChecked()
+        # Snapshot kết quả cũ MỘT lần TRƯỚC khi worker khởi động (worker sẽ
+        # mutate prog). Việc chèn từng dòng vào bảng là thao tác nặng (stat
+        # + 9 item + tooltip + lọc/tổng cho MỖI dòng) — làm đồng bộ trên
+        # luồng UI với vài trăm nghìn dòng cũ làm cửa sổ "not responding"
+        # nhiều phút TRƯỚC khi worker kịp chạy (đúng hiện tượng "bấm quét
+        # tiếp rồi đứng"). Chèn theo lô qua timer, worker chỉ start sau.
+        restore_rows: list[dict] = []
         if decision.prog is not None:
             # Khôi phục các dòng mật đã phát hiện ở lượt trước lên bảng.
             # Rel hiển thị tính lại theo thư mục ĐANG quét (R6): match kế
@@ -5051,18 +5108,75 @@ class SecretFileScanScreen(ScreenContent):
                         restored["relative_path"] = os.path.relpath(source, folder)
                     except ValueError:
                         pass
-                try:
-                    self._add_result(SecretScanMatch(**restored))
-                except (TypeError, ValueError):
-                    continue
+                restore_rows.append(restored)
         self._set_running_ui(True)
-        self._set_status("Đang chuẩn bị...")
         self.progress.setValue(0)
         self.progress.setMaximum(1)
+        self._restore_start_args = (
+            folder, first_page_only, decision, mode_key, page_limit, use_history
+        )
+        if len(restore_rows) <= _RESTORE_CHUNK:
+            # Lượt cũ ít kết quả: chèn ngay và khởi động worker luôn (hành
+            # vi cũ — path nhanh, test không cần bơm event loop).
+            self._insert_restore_rows(restore_rows)
+            self._begin_scan_thread()
+        else:
+            self._set_status(
+                f"Đang khôi phục {len(restore_rows)} kết quả cũ lên bảng..."
+            )
+            self._restore_queue = restore_rows
+            self._restore_done = 0
+            self._restore_timer.start()
 
+    def _insert_restore_rows(self, rows: list[dict]) -> None:
+        for restored in rows:
+            if self._cancel_event.is_set():
+                break
+            try:
+                self._add_result(SecretScanMatch(**restored))
+            except (TypeError, ValueError):
+                continue
+
+    def _restore_tick(self) -> None:
+        if self._cancel_event.is_set():
+            self._stop_restore()
+            self._restore_start_args = None
+            self._busy = False
+            self._set_running_ui(False)
+            self._set_status("Đã dừng trước khi bắt đầu lượt quét.")
+            return
+        chunk = self._restore_queue[:_RESTORE_CHUNK]
+        del self._restore_queue[:_RESTORE_CHUNK]
+        self._insert_restore_rows(chunk)
+        self._restore_done += len(chunk)
+        if self._restore_queue:
+            remaining = len(self._restore_queue)
+            self._set_status(
+                f"Đang khôi phục kết quả cũ... còn {remaining}/"
+                f"{self._restore_done + remaining}"
+            )
+            return
+        self._stop_restore()
+        self._begin_scan_thread()
+
+    def _stop_restore(self) -> None:
+        self._restore_timer.stop()
+        self._restore_queue = []
+
+    def _begin_scan_thread(self) -> None:
+        args = self._restore_start_args
+        self._restore_start_args = None
+        if args is None:
+            return
+        folder, first_page_only, decision, mode_key, page_limit, use_history = args
+        self._set_status("Đang chuẩn bị...")
+        # use_history đọc checkbox TRÊN LUỒNG UI trước khi start (worker đọc
+        # QWidget từ thread khác là hành vi không xác định).
+        kwargs = {"use_history": use_history}
         thread = threading.Thread(
             target=self._run_worker,
             args=(folder, first_page_only, decision, mode_key, page_limit),
+            kwargs=kwargs,
             daemon=True,
             name="secret-file-scan",
         )
@@ -5119,6 +5233,66 @@ class SecretFileScanScreen(ScreenContent):
             return ResumeDecision.RESUME_RESCAN
         return ResumeDecision.RESUME
 
+    def _load_progress_with_dialog(
+        self, folder: str, mode_key: str
+    ) -> tuple["ssp.SecretScanProgress | None", "BaseException | None"]:
+        """Nạp journal resume NGOÀI luồng UI.
+
+        ``SecretScanProgress.load`` đọc nguyên file + parse từng dòng JSONL —
+        với lượt quét dở cỡ 300k+ file (journal hàng trăm MB) chạy đồng bộ
+        trên luồng UI làm cửa sổ "not responding" nhiều phút trước khi hộp
+        thoại resume kịp hiện. Load trong thread nền; UI hiển thị dialog
+        tiến độ không xác định nếu quá 400ms. Trả (prog, exception).
+        """
+        result: dict = {}
+
+        def _load_work() -> None:
+            try:
+                result["prog"] = ssp.SecretScanProgress.load(folder, mode_key)
+            except BaseException as exc:  # noqa: BLE001 — giữ nguyên để caller
+                # phân loại như khối try/except cũ (JournalReadError riêng).
+                result["exc"] = exc
+            result["done"] = True
+
+        loader = threading.Thread(
+            target=_load_work, daemon=True, name="secret-scan-journal-load"
+        )
+        loader.start()
+        # Load nhanh (journal nhỏ / lượt mới): không hiện dialog, giữ hành vi
+        # cũ cho test và tương tác thường.
+        loader.join(0.4)
+        if not loader.is_alive():
+            return result.get("prog"), result.get("exc")
+
+        dlg = QProgressDialog(self)
+        dlg.setWindowTitle("Đang nạp lịch sử quét")
+        dlg.setLabelText(
+            "Đang đọc lịch sử lượt quét dở của thư mục này...\n"
+            "Phiên trước có nhiều kết quả nên có thể mất vài phút.\n"
+            "Vui lòng chờ — không tắt ứng dụng."
+        )
+        dlg.setRange(0, 0)  # progress không xác định (business/indeterminate)
+        dlg.setCancelButton(None)
+        dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        dlg.show()
+        loop = QEventLoop(self)
+        poll = QTimer(self)
+        poll.setInterval(60)
+
+        def _check_done() -> None:
+            if not loader.is_alive():
+                loop.quit()
+
+        poll.timeout.connect(_check_done)
+        poll.start()
+        try:
+            loop.exec()
+        finally:
+            poll.stop()
+            dlg.reset()
+            dlg.deleteLater()
+        return result.get("prog"), result.get("exc")
+
     def _resume_decision(
         self,
         folder: str,
@@ -5135,20 +5309,19 @@ class SecretFileScanScreen(ScreenContent):
             pass
         if mode_key is None:
             mode_key = "fast" if first_page_only else "thorough"
-        try:
-            prog = ssp.SecretScanProgress.load(folder, mode_key)
-        except ssp.JournalReadError as exc:
+        prog, load_exc = self._load_progress_with_dialog(folder, mode_key)
+        if isinstance(load_exc, ssp.JournalReadError):
             # B1-review: journal TỒN TẠI nhưng không đọc được — KHÔNG được
             # rơi vào RESTART ghi đè tiến độ; dừng rõ ràng cho người dùng.
             QMessageBox.information(
                 self,
                 "Không đọc được lịch sử quét",
-                f"Journal của thư mục này đang không đọc được ({exc}).\n"
+                f"Journal của thư mục này đang không đọc được ({load_exc}).\n"
                 "Không thể tiếp tục hay quét lại an toàn lúc này — vui lòng\n"
                 "kiểm tra ổ đĩa/quyền truy cập rồi thử lại.",
             )
             return None
-        except Exception:
+        if load_exc is not None:
             prog = None
         if prog is not None and getattr(prog, "foreign", False):
             # R3-review: journal đang thuộc writer khác — KHÔNG được tiếp
@@ -5247,6 +5420,9 @@ class SecretFileScanScreen(ScreenContent):
                 return ResumeDecision(
                     ResumeDecision.RESTART, restart_full=True
                 )
+            # Hủy: nhả khóa owner — thiếu close() làm lần quét kế tiếp trong
+            # cùng phiên bị nhận nhầm "journal foreign" cho tới khi restart.
+            prog.close()
             return None
 
         if kind == "legacy3":
@@ -5286,6 +5462,8 @@ class SecretFileScanScreen(ScreenContent):
                 return ResumeDecision(
                     ResumeDecision.RESUME_RESCAN, prog=prog, rescan_abs=targets
                 )
+            # Hủy (nhánh legacy3): nhả khóa owner như nhánh thường.
+            prog.close()
             return None
 
         box.setWindowTitle("Tiếp tục quét?")
@@ -5352,7 +5530,8 @@ class SecretFileScanScreen(ScreenContent):
 
     def _run_worker(self, folder: str, first_page_only: bool,
                     decision: "ResumeDecision | None" = None,
-                    mode_key: str | None = None, page_limit: int = 0) -> None:
+                    mode_key: str | None = None, page_limit: int = 0,
+                    use_history: bool | None = None) -> None:
         """Wrapper vòng đời (R1-review; C1-review): context RIÊNG theo lượt
         — cờ finished + tài nguyên là biến CỤC BỘ của wrapper invocation,
         không còn là field của màn hình (field chung từng bị lượt cũ ghi đè
@@ -5370,7 +5549,7 @@ class SecretFileScanScreen(ScreenContent):
         try:
             self._run_worker_impl(
                 folder, first_page_only, decision, mode_key, page_limit,
-                run_ctx,
+                run_ctx, use_history=use_history,
             )
         except Exception:
             logging.getLogger(__name__).exception(
@@ -5413,6 +5592,60 @@ class SecretFileScanScreen(ScreenContent):
                 })
             run_ctx["res"] = None  # C2: giải phóng cả trên nhánh lỗi
 
+    def _abort_prep_cancelled(
+        self,
+        run_ctx: dict,
+        folder: str,
+        first_page_only: bool,
+        mode_key: str | None,
+        stage: str,
+    ) -> None:
+        """Dừng lượt quét trong PHA CHUẨN BỊ (trước pha quét thật): nhả tài
+        nguyên đã mở và báo finished(cancelled=True).
+
+        Trước đây pha chuẩn bị (liệt kê thư mục, nạp registry, đối chiếu
+        fingerprint) KHÔNG có điểm kiểm tra Dừng và KHÔNG ghi log nào —
+        người dùng không phân biệt được "đang chuẩn bị" với "bị treo" và
+        bấm Dừng vô hiệu. Log ghi trực tiếp qua app_log_write để vẫn còn
+        trên đĩa kể cả khi hàng đợi signal UI chưa được xử lý."""
+        resources = run_ctx.get("res") or {}
+        for closer in (resources.get("prog"), resources.get("registry")):
+            if closer is not None:
+                try:
+                    closer.close()
+                except Exception:
+                    pass
+        resources["prog"] = None
+        resources["registry"] = None
+        app_log_write(
+            f"[prep] dừng theo yêu cầu ở pha chuẩn bị: {stage}", "info"
+        )
+        self.log_message.emit(
+            f"Đã dừng ở pha chuẩn bị ({stage}) — tiến độ cũ được giữ nguyên, "
+            "bấm Quét để tiếp tục.",
+            "info",
+        )
+        from scanindex.infra.version import get_version as _get_version
+
+        run_ctx["finished_emitted"] = True
+        self._scan_finished.emit({
+            "total": 0, "scanned": 0, "skipped": 0,
+            "cache_skipped": 0, "carried": 0, "cont_skipped": 0,
+            "completed_files": 0, "junk": 0, "failures": 0,
+            "rescan_pending": 0, "metadata_pending": 0,
+            "durability_confirmed": False, "cancelled": True,
+            "producer_stopped": False,
+            "stop_reason": f"Đã dừng theo yêu cầu ở pha chuẩn bị ({stage}).",
+            "work_root": resources.get("work_root"),
+            "app_version": _get_version(),
+            "updated": 0, "kept_old": 0,
+            "folder": folder,
+            "started": time.strftime("%d/%m/%Y %H:%M:%S"),
+            "mode": mode_key or (
+                "fast" if first_page_only else "thorough"
+            ),
+        })
+
     def _run_worker_impl(
         self,
         folder: str,
@@ -5421,6 +5654,7 @@ class SecretFileScanScreen(ScreenContent):
         mode_key: str | None = None,
         page_limit: int = 0,
         run_ctx: dict | None = None,
+        use_history: bool | None = None,
     ) -> None:
         if run_ctx is None:
             run_ctx = {
@@ -5471,8 +5705,20 @@ class SecretFileScanScreen(ScreenContent):
             getattr(prog, "restart_full", False)
         )
 
+        if self._cancel_event.is_set():
+            self._abort_prep_cancelled(
+                run_ctx, folder, first_page_only, mode_key, "chuẩn bị"
+            )
+            return
+        _walk_t0 = time.perf_counter()
         files = list(_iter_supported_files(folder))
         total = len(files)
+        # Log TRỰC TIẾP (không qua hàng đợi signal UI) — pha chuẩn bị dài
+        # vài phút phải để lại dấu vết trên app.log kể cả khi UI bận.
+        app_log_write(
+            f"[prep] liệt kê thư mục: {total} file hỗ trợ "
+            f"({time.perf_counter() - _walk_t0:.1f}s)"
+        )
         # Ghép nhiệm vụ quét lại theo đường dẫn tuyệt đối ĐÃ CHUẨN HÓA
         # (normcase): rel suy từ rescan_targets/rescan_pending có thể là chữ
         # thường trong khi tên file trên đĩa có chữ HOA — so khớp chuỗi rel
@@ -5481,6 +5727,11 @@ class SecretFileScanScreen(ScreenContent):
         enum_by_norm: dict[str, tuple[int, str]] = {}
         for _enum_idx, _enum_path in enumerate(files, start=1):
             enum_by_norm.setdefault(_norm(_enum_path), (_enum_idx, _enum_path))
+        if self._cancel_event.is_set():
+            self._abort_prep_cancelled(
+                run_ctx, folder, first_page_only, mode_key, "chuẩn hóa danh sách file"
+            )
+            return
 
         def _canonical_rel(abs_norm: str) -> str | None:
             """Rel đúng theo tên file trên đĩa cho abs đã chuẩn hóa."""
@@ -5488,13 +5739,24 @@ class SecretFileScanScreen(ScreenContent):
             return os.path.relpath(hit[1], folder) if hit else None
 
         pending, skipped = _split_pending(files, folder, prog.done_files())
+        if self._cancel_event.is_set():
+            self._abort_prep_cancelled(
+                run_ctx, folder, first_page_only, mode_key, "đối chiếu tiến độ journal"
+            )
+            return
+        app_log_write(
+            f"[prep] đối chiếu journal: còn {len(pending)} file chờ quét, "
+            f"{skipped} đã xong/bỏ qua"
+        )
 
         # Registry — tách ĐỌC cache khỏi GHI lịch sử (R4/R5 review):
         # - ĐỌC cache: chỉ khi checkbox "Tận dụng" bật VÀ không phải quét
         #   lại từ đầu (RESTART bỏ qua cache toàn lượt dù vẫn ghi mới).
         # - GHI lịch sử: bật khi checkbox bật, HOẶC khi resume nâng cấp
         #   (lựa chọn 2/3) vì người dùng đã yêu cầu lưu bền vững.
-        use_history = self.history_checkbox.isChecked()
+        if use_history is None:
+            # Fallback cho caller cũ (test gọi trực tiếp _run_worker_impl).
+            use_history = self.history_checkbox.isChecked()
         needs_upgrade = resume_like and (
             prog.app_version != app_version or bool(prog.migration)
         )
@@ -5511,9 +5773,24 @@ class SecretFileScanScreen(ScreenContent):
             preloaded = None
         registry = preloaded
         if registry is None:
-            registry = (
-                ssp.FileRegistry.load() if (use_history or needs_upgrade) else None
-            )
+            if use_history or needs_upgrade:
+                if self._cancel_event.is_set():
+                    self._abort_prep_cancelled(
+                        run_ctx, folder, first_page_only, mode_key,
+                        "nạp registry",
+                    )
+                    return
+                _reg_t0 = time.perf_counter()
+                registry = ssp.FileRegistry.load()
+                # Registry lớn (hàng trăm nghìn mục) nạp mất nhiều giây —
+                # phải để lại dấu vết với thời lượng thực tế.
+                app_log_write(
+                    f"[prep] nạp registry: "
+                    f"{len(getattr(registry, '_entries', {}))} mục "
+                    f"({time.perf_counter() - _reg_t0:.1f}s)"
+                )
+            else:
+                registry = None
         # R1-review: đăng ký để wrapper dọn handle khi lỗi trước try chính.
         run_ctx["res"]["registry"] = registry
         if registry is not None and getattr(registry, "readonly", False):
@@ -5582,7 +5859,28 @@ class SecretFileScanScreen(ScreenContent):
         if resume_like:
             resume_lookup_mode = "thorough" if cont_mode else mode_key
             registry_usable = registry is not None and not registry.readonly
-            for rel_done in sorted(prog.done_files()):
+            _requeue_iter = sorted(prog.done_files())
+            _requeue_total = len(_requeue_iter)
+            _requeue_t0 = time.perf_counter()
+            _requeue_next = 25_000
+            for _requeue_i, rel_done in enumerate(_requeue_iter, start=1):
+                if _requeue_i > _requeue_next:
+                    _requeue_next += 25_000
+                    app_log_write(
+                        f"[prep] đối chiếu file đã quét: {_requeue_i}/"
+                        f"{_requeue_total} "
+                        f"({time.perf_counter() - _requeue_t0:.1f}s)"
+                    )
+                    self._status_changed.emit(
+                        f"Đang đối chiếu file đã quét với đĩa "
+                        f"({_requeue_i}/{_requeue_total})..."
+                    )
+                if self._cancel_event.is_set():
+                    self._abort_prep_cancelled(
+                        run_ctx, folder, first_page_only, mode_key,
+                        "đối chiếu file đã quét",
+                    )
+                    return
                 hit_done = enum_by_norm.get(
                     _norm(os.path.join(folder, rel_done))
                 )
@@ -5623,6 +5921,12 @@ class SecretFileScanScreen(ScreenContent):
         rescan_norms: list[str] = []
         upgraded_ok = True
         inherited_created = 0
+        if self._cancel_event.is_set():
+            self._abort_prep_cancelled(
+                run_ctx, folder, first_page_only, mode_key,
+                "chuẩn bị quét lại file mật",
+            )
+            return
         if resume_like:
             if prog.rescan_pending:
                 # Rel trong rs có thể là chữ thường (journal do bản bị lỗi
@@ -5804,7 +6108,27 @@ class SecretFileScanScreen(ScreenContent):
             # đối chiếu theo đó thay vì suy từ matches.
             kie_pending_sync = prog.kie_spool_pending()
             synced_reg = 0
-            for rel_done in sorted(prog.ok_files()):
+            _sync_iter = sorted(prog.ok_files())
+            _sync_total = len(_sync_iter)
+            _sync_t0 = time.perf_counter()
+            _sync_next = 25_000
+            for _sync_i, rel_done in enumerate(_sync_iter, start=1):
+                if _sync_i > _sync_next:
+                    _sync_next += 25_000
+                    app_log_write(
+                        f"[prep] đồng bộ registry từ journal: {_sync_i}/"
+                        f"{_sync_total} ({time.perf_counter() - _sync_t0:.1f}s)"
+                    )
+                    self._status_changed.emit(
+                        f"Đang đồng bộ kết luận cũ vào registry "
+                        f"({_sync_i}/{_sync_total})..."
+                    )
+                if self._cancel_event.is_set():
+                    self._abort_prep_cancelled(
+                        run_ctx, folder, first_page_only, mode_key,
+                        "đồng bộ registry",
+                    )
+                    return
                 j_fp = prog.done_fingerprint(rel_done)
                 if j_fp is None:
                     continue  # không có mốc trong journal — không đối chiếu
@@ -5869,6 +6193,11 @@ class SecretFileScanScreen(ScreenContent):
         # ── Hàng đợi: pha quét lại file mật (nếu có) rồi pha pending ──────
         # Một file chỉ có MỘT task (R6): file nằm cả trong rescan lẫn pending
         # (trạng thái err) thì chỉ giữ nhiệm vụ quét lại.
+        if self._cancel_event.is_set():
+            self._abort_prep_cancelled(
+                run_ctx, folder, first_page_only, mode_key, "dựng hàng đợi quét"
+            )
+            return
         rescan_tasks: list[tuple[int, str]] = []
         rescan_missing = 0
         for norm_key in rescan_norms:
@@ -6171,7 +6500,7 @@ class SecretFileScanScreen(ScreenContent):
             file_work = os.path.join(work_root, f"{idx:05d}_{_safe_name(Path(path).stem)}")
 
             def file_log(message: str, rel_path=rel) -> None:
-                self.log_message.emit(f"[{rel_path}] {message}", "info")
+                self._queue_file_log(f"[{rel_path}] {message}", "info")
 
             def _prepare_spool_for_file(canon_path: str) -> dict | None:
                 # D2: copy canonical vào spool bền TRƯỚC khi submit job
@@ -7062,6 +7391,20 @@ class SecretFileScanScreen(ScreenContent):
             mem = memory_snapshot_text()
             if mem:
                 app_log_write(f"[mem] cuối lượt quét: {mem}", "info")
+            # Tóm tắt cuối lượt ghi TRỰC TIẾP xuống app.log (không qua hàng
+            # đợi signal UI) — đây là dòng quan trọng nhất khi tra cứu sau
+            # sự cố; nếu UI chết đúng lúc kết thúc thì nó vẫn phải còn.
+            app_log_write(
+                f"[run] kết thúc lượt quét {mode_key} '{folder}': "
+                f"file={folder_done[0]}/{total} quét={scanned[0]} "
+                f"bỏqua={skipped} cache={cache_skipped[0]} "
+                f"kế thừa={carried[0]} lỗi={failures[0]} "
+                f"chờ_quét_lại={len(prog.rescan_pending)} "
+                f"dừng={'có' if cancelled[0] else 'không'} "
+                f"bền_vững={'đạt' if not incomplete else 'CHƯA'} "
+                f"bắt đầu {started_display}",
+                "info",
+            )
             self._scan_finished.emit(
                 {
                     "total": total,
@@ -7727,6 +8070,18 @@ class SecretFileScanScreen(ScreenContent):
         if not self._feedback_timer.isActive():
             self._feedback_timer.start()
 
+    def _queue_file_log(self, msg: str, level: str = "info") -> None:
+        """Đệm log TỪNG FILE của worker: 1 phát signal / tick 100ms thay vì
+        1 phát / file. Với lượt 500k file, hàng đợi signal per-file từng
+        phình vô hạn (RAM) và đè vòng lặp sự kiện UI."""
+        self._pending_file_logs.append((msg, level))
+        if len(self._pending_file_logs) >= 300:
+            # Bảo vệ RAM khi luồng UI chậm: xả sớm thay vì tích vô hạn.
+            self._flush_worker_feedback()
+            return
+        if not self._feedback_timer.isActive():
+            self._feedback_timer.start()
+
     def _flush_worker_feedback(self) -> None:
         """Coalesce display-only feedback; results/actions are never queued."""
         self._feedback_timer.stop()
@@ -7734,6 +8089,21 @@ class SecretFileScanScreen(ScreenContent):
             self._set_status(self._pending_status)
         if self._pending_progress is not None:
             self._set_progress(*self._pending_progress)
+        if self._pending_file_logs:
+            logs = self._pending_file_logs
+            self._pending_file_logs = []
+            # Xả theo nhóm level, gộp nhiều dòng vào MỘT phát signal —
+            # LogPanel.append_log hiển thị nguyên khối, app.log ghi một
+            # entry nhiều dòng (vẫn đọc được từng file).
+            levels: list[str] = []
+            grouped: dict[str, list[str]] = {}
+            for msg, level in logs:
+                if level not in grouped:
+                    grouped[level] = []
+                    levels.append(level)
+                grouped[level].append(msg)
+            for level in levels:
+                self.log_message.emit("\n".join(grouped[level]), level)
 
     def _add_result(
         self, match: SecretScanMatch, missing: bool = False, quiet: bool = False

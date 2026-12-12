@@ -9,9 +9,11 @@ PyInstaller build. Support/diagnostics therefore had *no* durable trail.
 
 Design
 ------
-- One rotating file: ``<base_dir>/logs/app.log`` (2 MB × 3 backups,
-  UTF-8). Falls back to ``%TEMP%/scanindex_logs`` when the portable
-  folder is read-only.
+- One rotating file: ``<base_dir>/logs/app.log`` (5 MB × 10 backups,
+  UTF-8) — cửa sổ ~55 MB đủ giữ lịch sử MỘT LƯỢT QUÉT NHIỀU NGÀY (sự cố
+  12/2026: lượt 5 ngày × ~2 MB/ngày làm 3 backup × 2 MB quay mất gần hết
+  dấu vết cần chẩn đoán). Falls back to ``%TEMP%/scanindex_logs`` when
+  the portable folder is read-only.
 - The handler is attached to the ``scanindex`` logger at INFO, so every
   ``logging.getLogger("scanindex.…")`` in the codebase lands in the file
   automatically (propagation is disabled there to avoid double-printing
@@ -19,6 +21,13 @@ Design
 - :func:`write` is the escape hatch for code without a logger (the
   startup migration, UI signal mirrors). It echoes to stdout as well, so
   console launches keep their output.
+- Session start ghi kèm VERSION — câu hỏi đầu tiên của mọi phiên chẩn
+  đoán là "bản nào đang chạy".
+- Faulthandler: crash native (access violation) in Python stack CỦA TẤT
+  CẢ thread vào ``logs/faulthandler.log`` thay vì chết im lặng (riêng
+  0xC0000409 fast-fail thì vẫn phải tra Windows Event Viewer / dump).
+- Worker logs ``worker-<pid>.log`` được dọn tự động sau 14 ngày (máy quét
+  thật tích lũy 3500+ file vì mỗi process OCR pool sinh một file).
 - Lazy + failure-proof: setup never raises; when even the fallback dir
   fails, calls become no-ops.
 """
@@ -28,6 +37,7 @@ import logging
 import os
 import sys
 import tempfile
+import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -41,8 +51,15 @@ _LEVEL_MAP = {
     "debug": logging.DEBUG,
 }
 
+# Kích thước log chính: đủ cho lượt quét nhiều ngày (xem docstring).
+_MAX_BYTES_MAIN = 5_000_000
+_BACKUPS_MAIN = 10
+# worker-*.log cũ hơn ngưỡng này bị dọn lúc app chính khởi động.
+_WORKER_LOG_MAX_AGE_S = 14 * 86400
+
 _logger: logging.Logger | None = None
 _setup_tried = False
+_faulthandler_done = False
 
 
 def _target_dir() -> Path:
@@ -63,6 +80,47 @@ def _target_dir() -> Path:
     return fallback
 
 
+def _prune_worker_logs(base: Path) -> None:
+    """Dọn ``worker-<pid>.log`` quá cũ (chạy 1 lần trong setup() của app
+    chính — mỗi process OCR pool sinh một file nên máy quét thật tích lũy
+    hàng nghìn file chỉ sau vài ngày). Fail-safe: bỏ qua file đang khóa."""
+    try:
+        now = time.time()
+        victims: list[Path] = []
+        for p in base.glob("worker-*.log*"):
+            try:
+                if now - p.stat().st_mtime > _WORKER_LOG_MAX_AGE_S:
+                    victims.append(p)
+            except OSError:
+                continue
+        for p in victims:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
+def _enable_faulthandler(base: Path) -> None:
+    """Bật faulthandler: crash native (access violation / SIGSEGV) in
+    Python stack CỦA TẤT CẢ thread vào ``logs/faulthandler.log`` thay vì
+    chết im lặng (sự cố 09/12 không để lại dấu vết Python nào). Giới hạn
+    đã biết: 0xC0000409 là fast-fail (__fastfail) không qua handler tầng
+    user — với crash đó vẫn phải tra Windows Event Viewer / WER dump."""
+    global _faulthandler_done
+    if _faulthandler_done:
+        return
+    _faulthandler_done = True
+    try:
+        import faulthandler
+
+        fh = open(base / "faulthandler.log", "a", encoding="utf-8")
+        faulthandler.enable(file=fh, all_threads=True)
+    except Exception:
+        pass
+
+
 def setup(*, worker: bool = False) -> bool:
     """Attach the rotating file handler once. Idempotent; never raises."""
     global _logger, _setup_tried
@@ -72,10 +130,11 @@ def setup(*, worker: bool = False) -> bool:
         return False
     _setup_tried = True
     try:
+        base = _target_dir()
         handler = RotatingFileHandler(
-            _target_dir() / (f"worker-{os.getpid()}.log" if worker else "app.log"),
-            maxBytes=256_000 if worker else 2_000_000,
-            backupCount=1 if worker else 3,
+            base / (f"worker-{os.getpid()}.log" if worker else "app.log"),
+            maxBytes=256_000 if worker else _MAX_BYTES_MAIN,
+            backupCount=1 if worker else _BACKUPS_MAIN,
             encoding="utf-8",
         )
         handler.setFormatter(logging.Formatter(
@@ -90,7 +149,22 @@ def setup(*, worker: bool = False) -> bool:
         # logger's console handlers (when a library configured them).
         logger.propagate = False
         _logger = logger
-        logger.info("---- app log session start (pid=%s) ----", os.getpid())
+        if worker:
+            logger.info("---- app log session start (pid=%s) ----", os.getpid())
+        else:
+            # Chỉ app chính: bật faulthandler + dọn worker log cũ; dòng
+            # session start kèm VERSION (điều đầu cần biết khi chẩn đoán).
+            try:
+                from scanindex.infra.version import get_version
+                version = get_version()
+            except Exception:
+                version = "?"
+            logger.info(
+                "---- app log session start (pid=%s, version=%s) ----",
+                os.getpid(), version,
+            )
+            _enable_faulthandler(base)
+            _prune_worker_logs(base)
         return True
     except Exception:
         _logger = None
