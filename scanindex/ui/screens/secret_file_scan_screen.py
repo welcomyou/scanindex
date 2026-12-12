@@ -6005,7 +6005,27 @@ class SecretFileScanScreen(ScreenContent):
                 # thư mục cha sau đó hit cache, bỏ qua cả bộ quét/KIE). Sau
                 # khi quét lại, commit thường tự ghi entry final.
                 kie_pending_mig = prog.kie_spool_pending()
-                for rel in sorted(prog.ok_files()):
+                _mig_iter = sorted(prog.ok_files())
+                _mig_total = len(_mig_iter)
+                _mig_t0 = time.perf_counter()
+                _mig_next = 25_000
+                for _mig_i, rel in enumerate(_mig_iter, start=1):
+                    if _mig_i > _mig_next:
+                        _mig_next += 25_000
+                        app_log_write(
+                            f"[prep] nâng cấp lịch sử: {_mig_i}/{_mig_total} "
+                            f"file ({time.perf_counter() - _mig_t0:.1f}s)"
+                        )
+                        self._status_changed.emit(
+                            f"Đang nâng cấp lịch sử quét "
+                            f"({_mig_i}/{_mig_total})..."
+                        )
+                    if self._cancel_event.is_set():
+                        self._abort_prep_cancelled(
+                            run_ctx, folder, first_page_only, mode_key,
+                            "nâng cấp lịch sử quét",
+                        )
+                        return
                     if (
                         rel in changed_rels
                         or os.path.normcase(rel) in changed_normcases
@@ -6056,10 +6076,25 @@ class SecretFileScanScreen(ScreenContent):
                             continue
                         inherited_created += 1
                 if registry is not None:
-                    registry.bump_versions_exact(
+                    _bump_t0 = time.perf_counter()
+                    _bumped = registry.bump_versions_exact(
                         bump_paths, mode_key, app_version
                     )
+                    # Snapshot = VIẾT LẠI TOÀN BỘ registry (hàng trăm MB) —
+                    # pha dài nhất của nâng cấp, bắt buộc để lại dấu vết
+                    # thời lượng để không bị nhầm là treo.
+                    app_log_write(
+                        f"[prep] đóng dấu version mới cho {_bumped} entry "
+                        f"({time.perf_counter() - _bump_t0:.1f}s) — bắt đầu "
+                        "ghi lại toàn bộ registry..."
+                    )
+                    self._status_changed.emit("Đang ghi lại registry...")
+                    _snap_t0 = time.perf_counter()
                     registry.snapshot()
+                    app_log_write(
+                        f"[prep] ghi lại registry hoàn tất "
+                        f"({time.perf_counter() - _snap_t0:.1f}s)"
+                    )
                 if stat_failed or record_failed:
                     upgraded_ok = False
                     self.log_message.emit(
