@@ -233,10 +233,10 @@ def _iter_supported_files(folder: str) -> Iterable[str]:
 
 
 # Tên thư mục làm việc per-file phải gọn hơn giới hạn MAX_PATH 260 của
-# Windows: kho dữ liệu thật (D:\ShareData) đặt tên file theo TIÊU ĐỀ văn bản
+# Windows: một số kho dữ liệu thật đặt tên file theo TIÊU ĐỀ văn bản
 # (150–250+ ký tự) — ghép với <app>\temp\secret_scan_<ts>\<idx>_ là tràn
 # 260, os.makedirs rơi WinError 3/206 và HÀNG NGHÌN file lỗi tức thời mỗi
-# lượt quét tiếp (sự cố thật 12/12). Giới hạn + hash 8 ký tự giữ tính duy nhất.
+# lượt quét tiếp. Giới hạn + hash 8 ký tự giữ tính duy nhất.
 _SAFE_NAME_MAX = 80
 
 
