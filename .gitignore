@@ -120,6 +120,7 @@ tests/*
 !tests/test_archive_runner_ocr_reuse.py
 !tests/test_kie_doc_subject_postprocess.py
 !tests/test_data_versioning.py
+!tests/test_secret_scan_review.py
 !tests/test_secret_scan_excel_export.py
 !tests/test_secret_scan_progress.py
 !tests/test_secret_scan_precheck.py

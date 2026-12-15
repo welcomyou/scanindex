@@ -921,6 +921,27 @@ class PdfViewerWidget(QWidget):
         self._btn_prev_file.setEnabled(can_prev)
         self._btn_next_file.setEnabled(can_next)
 
+    def use_compact_toolbar(self):
+        """Leave space for the file review actions in a narrow split pane."""
+        self._compact_toolbar = True
+        self._toolbar_layout.setContentsMargins(3, 0, 3, 0)
+        self._toolbar_layout.setSpacing(3)
+        self._btn_fit.setText("↔")
+        self._btn_fit.setToolTip("Vừa trang")
+        self._btn_fit.setAccessibleName("Vừa trang")
+        for button, width in ((self._btn_zoom_out, 20), (self._btn_zoom_in, 20),
+                              (self._lbl_zoom, 40), (self._btn_fit, 24)):
+            button.setStyleSheet(button.styleSheet() + (
+                f"QPushButton {{ min-width:{width}px; max-width:{width}px; padding:0; }}"
+            ))
+        self._lbl_page.setStyleSheet(self._lbl_page.styleSheet() +
+                                     "QLabel#PageChip { padding: 3px 4px; }")
+
+    def _page_label(self, number):
+        if getattr(self, "_compact_toolbar", False):
+            return f"{number}/{self._page_count}"
+        return f"Trang {number} / {self._page_count}"
+
     def add_toolbar_widget(self, widget):
         """Chèn widget của màn hình gọi vào thanh công cụ, ngay sau chỉ
         số trang ("Trang x / y"). Lần gọi đầu tự kèm vạch phân cách.
@@ -1760,7 +1781,7 @@ class PdfViewerWidget(QWidget):
         for i in range(self._pages_widget.page_count() - 1, -1, -1):
             if value >= self._pages_widget.page_y_offset(i) - 20:
                 self._lbl_page.setText(
-                    f"Trang {i + 1} / {self._page_count}"
+                    self._page_label(i + 1)
                 )
                 break
         self._scroll_timer.start()
@@ -1912,7 +1933,7 @@ class PdfViewerWidget(QWidget):
     def _update_nav_state(self):
         has = self._doc is not None
         self._lbl_page.setText(
-            f"Trang 1 / {self._page_count}" if has else ""
+            self._page_label(1) if has else ""
         )
         self._lbl_page.setVisible(has)
         if hasattr(self, "_btn_print"):

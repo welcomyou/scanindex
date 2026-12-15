@@ -13,6 +13,8 @@ import stat
 import subprocess
 import textwrap
 import threading
+import zipfile
+from contextlib import contextmanager
 import time
 import unicodedata
 from dataclasses import asdict, dataclass, field
@@ -76,6 +78,7 @@ from scanindex.ui.theme import (
     COLOR_RED,
     COLOR_SURFACE,
     COLOR_TEXT,
+    COLOR_TEXT_MUTED,
     COLOR_TEXT_SECONDARY,
     FONT_UI,
     RADIUS_MD,
@@ -94,6 +97,10 @@ _SECRET_SCAN_DPI = 200
 # Số dòng kết quả cũ tối đa chèn ĐỒNG BỘ khi resume; vượt ngưỡng thì chèn theo
 # lô qua _restore_tick để luồng UI không bị khóa (xem _start_scan_worker).
 _RESTORE_CHUNK = 200
+# Độ dày tay nắm kéo giữa bảng kết quả và khung xem trước (px logic). Dùng
+# chung cho setHandleWidth() VÀ width trong QSS: hai chỗ lệch nhau thì tay
+# nắm đè lệch lên mép hai pane (xem _build_ui).
+_SPLITTER_HANDLE_PX = 4
 
 
 # Alias (KHÔNG subclass) — engine bắt `CoreScanCancelled` để truyền nguyên
@@ -137,6 +144,36 @@ _SCAN_MAX_INFLIGHT_FILES = 32
 # Đây là nguyên nhân crash 0xc0000409 trên máy quét (crash lúc 2s sau đợt
 # sweep file rác _._/0-byte đầu lượt resume, pid = process chính).
 _FITZ_LOCK = threading.RLock()
+_WORD_LOCK = threading.Lock()
+
+
+@contextmanager
+def _word_session():
+    # COM apartments belong to the calling thread. Serialize only conversion,
+    # leaving the shared page pool free to work on other files.
+    with _WORD_LOCK:
+        try:
+            import pythoncom
+            pythoncom.CoInitialize()
+        except ImportError:
+            pythoncom = None
+        try:
+            yield
+        finally:
+            if pythoncom is not None:
+                pythoncom.CoUninitialize()
+
+
+def _docx_has_graphics(path):
+    with zipfile.ZipFile(path) as package:
+        for name in package.namelist():
+            if name.startswith("word/media/"):
+                return True
+            if re.fullmatch(r"word/(document|header\d*|footer\d*)\.xml", name):
+                if re.search(rb"<(?:\w+:)?(?:drawing|pict|object|AlternateContent)\b",
+                             package.read(name)):
+                    return True
+    return False
 
 
 @dataclass
@@ -173,6 +210,12 @@ class SecretScanMatch:
     # dòng có file đã bị xóa khỏi đĩa; file còn tồn tại thì hiển thị luôn
     # mtime hiện thời (xem _file_mtime_for_display).
     file_mtime: float = 0.0
+    suspected: bool = False
+    review_score: int = 0  # Legacy journals only. No longer used for decisions.
+
+    @property
+    def display_keyword(self) -> str:
+        return f"NGHI MẬT ({self.keyword})" if self.suspected else self.keyword
 
 
 @dataclass
@@ -210,7 +253,7 @@ class SecretScanArtifact:
     source_pdf: str
     canonical: dict
     rotations: list[int] | None = None
-    # clean | confirmed_positive | unconfirmed (LightGBM lỗi — dương có cảnh
+    # clean | confirmed_positive | suspected | unconfirmed (LightGBM lỗi — dương có cảnh
     # báo) | error. Đi xuyên suốt journal/registry/Excel, không chỉ nằm ở note.
     status: str = "clean"
     # GĐ K: True khi metadata (cơ quan/năm) đang chạy deferred trên pool KIE —
@@ -382,6 +425,7 @@ def _export_word_pdf(doc, out_pdf: str, *, first_page_only: bool) -> None:
         doc.ExportAsFixedFormat(os.path.abspath(out_pdf), 17)
 
 
+@_word_session()
 def _convert_doc_with_word(
     source_path: str,
     out_pdf: str,
@@ -400,7 +444,8 @@ def _convert_doc_with_word(
             word = win32com.client.DispatchEx("Word.Application")
             word.Visible = False
             word.DisplayAlerts = 0
-            doc = word.Documents.Open(os.path.abspath(source_path), ReadOnly=True)
+            word.AutomationSecurity = 3
+            doc = word.Documents.Open(os.path.abspath(source_path), ReadOnly=True, AddToRecentFiles=False)
             _export_word_pdf(doc, out_pdf, first_page_only=first_page_only)
             return os.path.exists(out_pdf)
         except Exception:
@@ -428,7 +473,8 @@ def _convert_doc_with_word(
         word = comtypes.client.CreateObject("Word.Application")
         word.Visible = False
         word.DisplayAlerts = 0
-        doc = word.Documents.Open(os.path.abspath(source_path), ReadOnly=True)
+        word.AutomationSecurity = 3
+        doc = word.Documents.Open(os.path.abspath(source_path), ReadOnly=True, AddToRecentFiles=False)
         _export_word_pdf(doc, out_pdf, first_page_only=first_page_only)
         return os.path.exists(out_pdf)
     except Exception:
@@ -479,6 +525,7 @@ def _convert_doc_with_soffice(source_path: str, out_pdf: str) -> bool:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            errors="replace",
             timeout=180,
             check=False,
         )
@@ -506,14 +553,10 @@ def _convert_document_to_pdf(
 ) -> str:
     if _convert_doc_with_word(source_path, out_pdf, first_page_only=first_page_only):
         return out_pdf
-    if not first_page_only and _convert_doc_with_soffice(source_path, out_pdf):
-        return out_pdf
-    if source_path.lower().endswith(".docx"):
-        return _convert_docx_text_fallback(
-            source_path,
-            out_pdf,
-            first_page_only=first_page_only,
-        )
+    # A synthetic text-only PDF would silently discard the very stamp we need.
+    with _WORD_LOCK:
+        if _convert_doc_with_soffice(source_path, out_pdf):
+            return out_pdf
     raise RuntimeError(
         "Không chuyển được DOC/DOCX sang PDF. Cần Microsoft Word hoặc LibreOffice."
     )
@@ -685,12 +728,16 @@ def _docx_text_lines(source_path: str, *, first_page_only: bool) -> list[str]:
                 add_container(header)
     for text in _iter_docx_body_texts(document):
         add_text(text)
+    for section in document.sections:
+        for footer_name in ("first_page_footer", "footer", "even_page_footer"):
+            add_container(getattr(section, footer_name, None))
 
     if first_page_only:
         return lines[:_DOC_NATIVE_FIRST_PAGE_LINE_LIMIT]
     return lines
 
 
+@_word_session()
 def _doc_text_lines_with_word(source_path: str, *, first_page_only: bool) -> list[str]:
     try:
         import win32com.client  # type: ignore
@@ -703,15 +750,23 @@ def _doc_text_lines_with_word(source_path: str, *, first_page_only: bool) -> lis
         word = win32com.client.DispatchEx("Word.Application")
         word.Visible = False
         word.DisplayAlerts = 0
+        word.AutomationSecurity = 3
         doc = word.Documents.Open(
             os.path.abspath(source_path),
             ReadOnly=True,
             AddToRecentFiles=False,
             ConfirmConversions=False,
         )
+        # Legacy DOC may keep a floating stamp in a header or footer.
+        if doc.Shapes.Count or doc.InlineShapes.Count:
+            return []
+        for section in doc.Sections:
+            for parts in (section.Headers, section.Footers):
+                for part in parts:
+                    if part.Exists and (part.Shapes.Count or part.Range.InlineShapes.Count):
+                        return []
         if first_page_only:
             try:
-                # Word constants: wdGoToPage=1, wdGoToAbsolute=1.
                 start = doc.GoTo(What=1, Which=1, Count=1).Start
                 try:
                     end = doc.GoTo(What=1, Which=1, Count=2).Start
@@ -1175,12 +1230,25 @@ def _process_pdf_per_page(
             ]
             # Pre-open pages we need; classify once.
             classifications: dict[int, str] = {}
+            native_marks = {}
             for page_idx in page_indices:
                 if page_idx < 0 or page_idx >= total:
                     continue
                 try:
                     info = classify_pdf_page(doc, page_idx)
                     classifications[page_idx] = info.get("source_mode") or "scan"
+                    if classifications[page_idx] == "digital":
+                        page = doc[page_idx]
+                        # Small image stamps fall below the general PDF mixed threshold.
+                        word = source_path.lower().endswith((".doc", ".docx"))
+                        if page.get_image_info() or (word and page.get_drawings()):
+                            classifications[page_idx] = "mixed"
+                    if classifications[page_idx] == "mixed":
+                        native = _build_native_page_record_from_pdf(doc[page_idx], page_idx)
+                        keyword = _detect_secret_on_page({"pages": [native]}, page_idx)
+                        if keyword:
+                            native["source_mode"] = "digital"
+                            native_marks[page_idx] = native
                 except Exception as exc:
                     log_cb(f"Phân loại trang {page_idx + 1} lỗi: {exc} → OCR")
                     classifications[page_idx] = "scan"
@@ -1231,6 +1299,9 @@ def _process_pdf_per_page(
         page_record["lines"] = lines_data
         page_record["words"] = words_data
         page_record["source_mode"] = classifications.get(page_idx, "scan")
+        if page_idx in native_marks:
+            if not _detect_secret_on_page({"pages": [page_record]}, page_idx):
+                return native_marks[page_idx]
         return page_record
 
     completed_scan_pages: set[int] = set()
@@ -1548,6 +1619,8 @@ def _derive_status_from_matches(match_dicts: list[dict]) -> str:
     for d in match_dicts:
         if "chưa xác nhận LightGBM" in str((d or {}).get("note") or ""):
             return "unconfirmed"
+    if match_dicts and all(d.get("suspected") for d in match_dicts):
+        return "suspected"
     return "confirmed_positive" if match_dicts else "clean"
 
 
@@ -1603,6 +1676,11 @@ def _continue_classify(
                 continue
             old_dicts, old_status, _entry_version = hit
             if old_dicts:
+                if all(d.get("suspected") for d in old_dicts):
+                    if word_document or total_pages < 0:
+                        return ("full", old_dicts, "suspected", 0)
+                    if total_pages > offset:
+                        return ("window", old_dicts, "suspected", offset)
                 return ("carry", old_dicts, str(old_status), 0)
             if word_document:
                 # DOC/DOCX: native text, không OCR — quét toàn bộ rẻ và
@@ -1838,6 +1916,7 @@ def _process_and_detect_streaming(
     current_map: list[int] = []  # rel → abs cho lượt đang xử lý ([] = không xoay)
     detected_rel: set[int] = set()  # trang đã dò trong lượt hiện tại
     pending_candidates: list[tuple[SecretScanMatch, int]] = []
+    review_candidates = []
     coverage_incomplete = False
     # Trạng thái từ TẬP (P1-08) — không dùng một biến "sự kiện cuối cùng":
     any_accepted = False          # đã có dấu được LightGBM chấp nhận
@@ -1891,8 +1970,20 @@ def _process_and_detect_streaming(
             any_accepted = True
             accepted_page = abs_page_idx
             return True
+        # The original detector and positive path have already run. Only
+        # rejected document starts are eligible for this secondary review.
+        from scanindex.core.secret_stamp_review import assess_page
+        page = _page_for_index(canonical, abs_page_idx)
+        keyword = assess_page(page or {})
+        if keyword:
+            match.keyword = keyword
+            match.suspected = True
+            match.note += "; Nghi mật, LightGBM chưa xác nhận trang đầu"
+            review_candidates.append(match)
+            log_cb(f"Nghi mật ở trang {match.page_number + page_start}, tiếp tục xét")
+            return False
         log_cb(
-            f"Bỏ qua dấu {match.keyword} ở trang {match.page_number}: "
+            f"Bỏ qua dấu {match.keyword} ở trang {match.page_number + page_start}: "
             "LightGBM không xác định là trang đầu văn bản — tiếp tục xét "
             "các trang sau"
         )
@@ -1904,8 +1995,6 @@ def _process_and_detect_streaming(
         if cancel_event.is_set():
             raise _ScanCancelled()
         detected_rel.add(rel_page_idx)
-        if not _detect_secret_on_page(canonical_partial, rel_page_idx):
-            return False
         page_hits = _collect_secret_matches(
             canonical_partial,
             [rel_page_idx],
@@ -2039,7 +2128,7 @@ def _process_and_detect_streaming(
             deferred_errors.clear()
         if any_accepted:
             log_cb(
-                f"Phát hiện dấu mật ở trang {accepted_page + 1} — "
+                f"Phát hiện dấu mật ở trang {accepted_page + page_start + 1} — "
                 "dừng; các trang sau không OCR/xét nữa."
             )
             break
@@ -2048,6 +2137,19 @@ def _process_and_detect_streaming(
     _finalize_canonical(canonical, json_path)
     if any_accepted:
         mark_status = "accepted"
+    elif review_candidates and not matches:
+        from scanindex.core.secret_stamp_review import most_sensitive
+        level = most_sensitive(m.keyword for m in review_candidates)
+        best = next(m for m in review_candidates if m.keyword == level)
+        others = [str(m.page_number + page_start) for m in review_candidates if m is not best]
+        if others:
+            best.note += "; Trang nghi mật khác: " + ", ".join(others[:20])
+            if len(others) > 20:
+                best.note += f" (+{len(others) - 20})"
+        if lgbm_error and "chưa xác nhận LightGBM" not in best.note:
+            best.note += "; một số trang chưa xác nhận LightGBM do lỗi mô hình"
+        matches.append(best)
+        mark_status = "lgbm_error_unconfirmed" if lgbm_error or coverage_incomplete else "suspected"
     elif lgbm_error or coverage_incomplete:
         # LGBM lỗi hoặc còn trang chưa xét (bỏ theo ứng viên tiềm năng đã bị
         # loại) → chưa đủ cơ sở kết luận sạch — caller xếp unconfirmed.
@@ -2055,34 +2157,6 @@ def _process_and_detect_streaming(
     else:
         mark_status = "none"
     return canonical, matches, rotations, mark_status
-
-
-def _filter_matches_by_doc_start(
-    matches: list[SecretScanMatch],
-    canonical_json_path: str,
-    log_cb: Callable[[str], None],
-) -> list[SecretScanMatch]:
-    if not matches:
-        return []
-    try:
-        doc_start_pages, lgbm_note = _doc_start_pages(canonical_json_path)
-    except Exception as exc:
-        log_cb(f"LightGBM lỗi, không xác nhận trang đầu văn bản: {exc}")
-        return []
-
-    starts = set(doc_start_pages)
-    accepted: list[SecretScanMatch] = []
-    for match in matches:
-        page_index = max(0, int(match.page_number) - 1)
-        if page_index in starts:
-            match.note = f"{match.note}; {lgbm_note}; xác nhận trang đầu"
-            accepted.append(match)
-        else:
-            log_cb(
-                f"Bỏ qua dấu {match.keyword} ở trang {match.page_number}: "
-                "LightGBM không xác định là trang đầu văn bản"
-            )
-    return accepted
 
 
 # ---------------------------------------------------------------------------
@@ -2406,6 +2480,8 @@ def _apply_declassification_notes(
     )
     year_by_page: dict[int, int] = {}
     for match in matches:
+        if match.suspected:
+            continue
         # Idempotent: bỏ ghi chú giải mật cũ trước khi tính lại (năm KIE có
         # thể khác năm regex baseline — chỉ được tồn tại MỘT ghi chú cuối).
         base_note = _strip_declass_note_details(str(match.note or ""))
@@ -2622,7 +2698,7 @@ def scan_one_file_for_secret_artifact(
     """Scan one file for classified-document stamps.
 
     Routing:
-      - Word (.doc/.docx): always treated as digital — native text only, no OCR.
+      - Word: read native text, render and OCR documents with graphics.
       - PDF: per-file classify digital/scan first. Scan files are
         rotation-corrected (classifier 4 hướng của Số hóa lưu trữ) BEFORE
         OCR — digital files skip this (never rotated). Each page is then
@@ -2670,15 +2746,19 @@ def scan_one_file_for_secret_artifact(
     stop_first = not first_page_only
     canonical_json_path = os.path.join(file_work_dir, "ocr.json.zst")
 
-    # ── Word: always digital, native text, never OCR ──────────────────────
+    # Word text-only fast path. Graphics require the real PDF rendering.
+    native_canonical = None
     if word_document:
-        native_canonical, native_note = _native_canonical_for_source(
-            source_path,
-            thorough=not first_page_only,
-            json_path=canonical_json_path,
-        )
+        graphics = ext == ".docx" and _docx_has_graphics(source_path)
+        if not graphics:
+            native_canonical, native_note = _native_canonical_for_source(
+                source_path, thorough=not first_page_only, json_path=canonical_json_path,
+            )
         if native_canonical is None:
-            raise RuntimeError("Không đọc được DOC/DOCX — cần Word hoặc LibreOffice")
+            log_cb("Word có hình hoặc chưa đọc đủ nội dung, chuyển PDF để kiểm tra")
+            if cancel_event.is_set():
+                raise _ScanCancelled()
+    if native_canonical is not None:
         chars, lines = _native_text_stats(native_canonical)
         log_cb(f"DOC/DOCX digital: dùng text trực tiếp ({lines} dòng, {chars} ký tự)")
         note = native_note
@@ -2716,7 +2796,6 @@ def scan_one_file_for_secret_artifact(
             rotations=None,
             status="confirmed_positive" if matches else "clean",
         )
-
     # ── PDF: per-page classify (digital / scan / mixed) ───────────────────
     source_pdf, source_note = _source_to_pdf(
         source_path,
@@ -2752,7 +2831,7 @@ def scan_one_file_for_secret_artifact(
 
     # For single-page PDFs, no need to extract a sub-PDF — classify + OCR in place.
     scan_pdf = source_pdf
-    if first_page_only and ext == ".pdf" and total_pages > 1:
+    if first_page_only and total_pages > 1:
         first_pdf = os.path.join(file_work_dir, "first_page.pdf")
         scan_pdf = _extract_pdf_pages(source_pdf, first_pdf, [0])
         page_indices = [0]
@@ -2888,9 +2967,11 @@ def scan_one_file_for_secret_artifact(
     )
     # Xác nhận LightGBM đã chạy TỪNG TRANG trong streaming (không còn filter
     # hậu-hội): matches = dấu đã chấp nhận (+ ứng viên chưa xác nhận khi
-    # LightGBM lỗi). Ba trạng thái: confirmed_positive / unconfirmed / clean.
+    # LightGBM lỗi). Giữ riêng các ứng viên nghi mật cần người kiểm tra.
     if matches and mark_status == "accepted":
         artifact_status = "confirmed_positive"
+    elif mark_status == "suspected":
+        artifact_status = "suspected"
     elif mark_status == "lgbm_error_unconfirmed":
         artifact_status = "unconfirmed"
     else:
@@ -2902,12 +2983,15 @@ def scan_one_file_for_secret_artifact(
     # Cơ quan dự phòng trước, giải mật sau — xem chú thích nhánh Word.
     # GĐ K: PDF Tìm kỹ có thể deferred (OCRTOOL_KIE_DEFERRED=1) — metadata
     # điền vào matches trước khi lượt quét commit (drain cuối lượt).
-    deferred_kie = _try_deferred_kie(
+    # Preserve the existing metadata/retry path for model errors. An ordinary
+    # review candidate can be superseded by a prior window before commit.
+    review_only = artifact_status == "suspected"
+    deferred_kie = None if review_only else _try_deferred_kie(
         matches, canonical, canonical_json_path, run_id=run_id,
         kie_spool_cb=kie_spool_cb, artifact_status=artifact_status,
         ordinal_offset=page_start,
     )
-    if deferred_kie is None:
+    if deferred_kie is None and not review_only:
         _apply_kie_org_fallback(
             matches, canonical_json_path, ordinal_offset=page_start
         )
@@ -3556,7 +3640,9 @@ def export_matches_to_excel(
         row = idx + 1
         org_code = _effective_org_code(match)
         ws.cell(row=row, column=1, value=idx).alignment = center
-        ws.cell(row=row, column=2, value=match.keyword)
+        mark_cell = ws.cell(row=row, column=2, value=match.display_keyword)
+        if match.suspected:
+            mark_cell.font = Font(color="A87500", bold=True)
         ws.cell(row=row, column=3, value=os.path.basename(match.source_path))
         ws.cell(row=row, column=4, value=org_code)
         ws.cell(
@@ -3590,10 +3676,14 @@ def export_matches_to_excel(
         ws.column_dimensions[get_column_letter(col)].width = width
     ws.freeze_panes = "A2"
     last_col = get_column_letter(len(EXCEL_HEADERS))
+    if any(m.suspected for m in matches):
+        ws.column_dimensions["B"].width = 30
     ws.auto_filter.ref = f"A1:{last_col}{max(1, len(matches) + 1)}"
 
     if scan_summary:
-        _write_summary_sheet(wb, scan_summary, len(matches))
+        suspected = sum(m.suspected for m in matches)
+        summary = dict(scan_summary, found=len(matches) - suspected, suspected=suspected)
+        _write_summary_sheet(wb, summary, len(matches))
 
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
     wb.save(output_path)
@@ -3619,6 +3709,7 @@ _SUMMARY_ROWS = [
     ("updated", "File mật cập nhật kết quả"),
     ("kept_old", "File mật giữ kết quả cũ"),
     ("found", "Số dòng mật phát hiện"),
+    ("suspected", "Số dòng nghi mật cần kiểm tra"),
     ("app_version", "Phiên bản ứng dụng"),
 ]
 
@@ -3645,6 +3736,9 @@ def _summary_conclusion(summary: dict, found: int) -> str:
             f"Lượt quét {status.lower()} — file minh chứng chưa đủ điều kiện "
             "làm kết luận cuối cùng"
         )
+    if summary.get("suspected"):
+        count = int(summary["suspected"])
+        return f"{found-count} dòng mật xác nhận, {count} dòng nghi mật cần kiểm tra"
     if found:
         return f"Phát hiện {found} dòng văn bản mật (xem sheet danh sách)"
     return "Không phát hiện văn bản mật nào trong thư mục rà soát"
@@ -3696,6 +3790,25 @@ def _norm(path: str) -> str:
 # Cơ quan, Ghi chú — kết quả sửa được ghi NGAY vào match của dòng nên
 # "Xuất Excel" dùng luôn giá trị mới. Các cột còn lại chỉ xem.
 _EDITABLE_COLS = frozenset({1, 3, 4, 8})
+
+# Bộ lọc theo độ mật của danh sách: (nhãn trong combo, khoá so khớp). "all"
+# phải luôn là mục đầu (_reset_results về mục 0). "suspected" = dòng NGHI
+# MẬT (có dấu nhưng chưa xác nhận); các khoá còn lại là độ mật ĐÃ xác nhận,
+# lấy đúng giá trị của cột Độ mật (ssp.MANUAL_LEVELS) — dòng nghi mật mang
+# dấu "TỐI MẬT" thuộc mục "Nghi mật", KHÔNG nằm trong mục "Tối mật".
+_STATUS_FILTER_ALL = "all"
+_STATUS_FILTER_SUSPECTED = "suspected"
+_STATUS_FILTER_ITEMS: tuple[tuple[str, str], ...] = (
+    ("Tất cả", _STATUS_FILTER_ALL),
+    *((level.capitalize(), level) for level in ssp.MANUAL_LEVELS),
+    ("Nghi mật", _STATUS_FILTER_SUSPECTED),
+)
+
+
+def _norm_level(text: object) -> str:
+    """Chuẩn hoá độ mật để so khớp bộ lọc: NFC, in hoa, gộp khoảng trắng —
+    cột Độ mật sửa tay / nạp từ Excel có thể là "Mật", "tuyệt mật", "TỐI  MẬT"."""
+    return " ".join(unicodedata.normalize("NFC", str(text or "")).upper().split())
 
 
 def _match_scan_root(match: SecretScanMatch) -> str:
@@ -4015,11 +4128,14 @@ def load_secret_matches_from_excel(xlsx_path: str) -> list[SecretScanMatch]:
                         break
                     except ValueError:
                         continue
+            label = str(cell(r, c_key) or "").strip()
+            review = re.fullmatch(r"NGHI MẬT \((.+)\)", label)
             matches.append(
                 SecretScanMatch(
                     source_path=source,
                     relative_path=rel,
-                    keyword=str(cell(r, c_key) or "").strip(),
+                    keyword=review.group(1) if review else label,
+                    suspected=bool(review),
                     page_number=max(1, page),
                     mode=str(cell(r, c_mode) or "load").strip() or "load",
                     ocr_pdf_path="",
@@ -4124,6 +4240,59 @@ class _BusySpinner(QWidget):
             y = center_y + 17 * math.sin(angle) - 2
             painter.drawEllipse(int(x), int(y), 4, 4)
         painter.end()
+
+
+class _ElidedLabel(QLabel):
+    """QLabel một dòng KHÔNG ghim chiều rộng tối thiểu của layout.
+
+    Nhãn tổng danh sách mật dài thêm "— đang lọc: hiện x/y dòng" mỗi khi bật
+    bộ lọc: là QLabel thường thì nó kéo chiều rộng tối thiểu của panel bảng
+    lên ~650px, tay nắm không kéo sang trái nổi và khung xem trước không thể
+    mở rộng. Lớp này cho nhãn co xuống 0px — chữ dài bị cắt "…" theo chỗ
+    trống thực tế khi vẽ; ``text()`` vẫn là nguyên văn, tooltip chỉ hiện khi
+    chữ đang bị cắt."""
+
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self._sync_tooltip()
+
+    def setText(self, text: str) -> None:
+        super().setText(text)
+        self._sync_tooltip()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._sync_tooltip()
+
+    def minimumSizeHint(self):
+        size = super().minimumSizeHint()
+        size.setWidth(0)
+        return size
+
+    def _is_clipped(self) -> bool:
+        return (
+            self.fontMetrics().horizontalAdvance(self.text())
+            > self.contentsRect().width()
+        )
+
+    def _sync_tooltip(self) -> None:
+        self.setToolTip(self.text() if self._is_clipped() else "")
+
+    def paintEvent(self, event) -> None:
+        rect = self.contentsRect()
+        if not self._is_clipped():
+            super().paintEvent(event)
+            return
+        painter = QPainter(self)
+        self.drawFrame(painter)
+        self.style().drawItemText(
+            painter, rect,
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            self.palette(), self.isEnabled(),
+            self.fontMetrics().elidedText(
+                self.text(), Qt.TextElideMode.ElideRight, max(1, rect.width())
+            ),
+        )
 
 
 class _CheckAllHeader(QHeaderView):
@@ -4274,6 +4443,7 @@ class SecretFileScanScreen(ScreenContent):
         # Derived UI counts, maintained alongside row insertion/removal.
         # The table remains the source of matches for actions and export.
         self._result_file_keys: set[str] = set()
+        self._suspected_keys: set[str] = set()
         self._result_items_by_file: dict[str, list[QTableWidgetItem]] = {}
         self._checked_row_ids: set[int] = set()
         self._visible_checked_rows = 0
@@ -4298,6 +4468,7 @@ class SecretFileScanScreen(ScreenContent):
         self._feedback_timer.setInterval(100)
         self._feedback_timer.timeout.connect(self._flush_worker_feedback)
         self._preview_current: SecretScanMatch | None = None
+        self._preview_fp = None
         self._preview_convert_gen = 0
         self._preview_cache: dict[tuple, str] = {}
         # Lượt "Sao chép file mật" đang chạy (một lượt mỗi lần, nền thread).
@@ -4590,12 +4761,28 @@ class SecretFileScanScreen(ScreenContent):
         left_layout.setSpacing(SP[2])
 
         results_header = QHBoxLayout()
-        self.lbl_total = QLabel("Tổng: 0 văn bản mật")
+        # Nhãn tổng co giãn được (không ghin chiều rộng tối thiểu của panel
+        # trái): bật bộ lọc thì chữ dài gấp đôi, mà hàng điều khiển phải để
+        # tay nắm kéo bảng hẹp xuống được.
+        self.lbl_total = _ElidedLabel("Tổng: 0 văn bản mật")
         self.lbl_total.setStyleSheet(
             f"color: {COLOR_TEXT}; font: 600 13px '{FONT_UI}';"
         )
         results_header.addWidget(self.lbl_total)
 
+        self.status_filter = QComboBox()
+        for label, key in _STATUS_FILTER_ITEMS:
+            self.status_filter.addItem(label, key)
+        self.status_filter.setToolTip(
+            translations.localize_text(
+                "Chỉ hiện dòng theo độ mật: Mật / Tối mật / Tuyệt mật = dòng đã\n"
+                "xác nhận đúng độ đó; Nghi mật = dòng có dấu nhưng chưa xác\n"
+                "nhận. Chỉ ẩn/hiện dòng, không xóa — \"Xuất Excel\" vẫn xuất\n"
+                "toàn bộ danh sách."
+            )
+        )
+        self.status_filter.currentIndexChanged.connect(self._apply_filter)
+        results_header.addWidget(self.status_filter)
         self.filter_edit = QLineEdit()
         self.filter_edit.setPlaceholderText(
             translations.localize_text("🔍 Gõ để lọc danh sách…")
@@ -4642,11 +4829,17 @@ class SecretFileScanScreen(ScreenContent):
         # người dùng vừa kéo tay. Không stretch → phần dư chia theo tỷ lệ
         # hiện có, vị trí tay nắm người dùng kéo được giữ nguyên.
         splitter.setSizes([760, 440])
-        # Tay nắm mảnh 2px (1/4 độ dày cũ 8px theo yêu cầu) + đổi màu accent
-        # khi rê chuột để dễ định vị khi kéo đổi tỷ lệ bảng / khung xem trước.
-        splitter.setHandleWidth(2)
+        # Tay nắm 4px + đổi màu accent khi rê chuột. Nền là xám tương phản hẳn
+        # với màu viền (sáng hơn viền ở theme tối, tối hơn viền ở theme sáng):
+        # tay nắm 2px cũ trùng màu viền bảng / khung xem nên gần như không tóm
+        # được khi kéo đổi tỷ lệ. width trong QSS BẮT BUỘC bằng
+        # setHandleWidth(): stylesheet toàn cục ép `QSplitter::handle {width:
+        # 3px}` đè lên setHandleWidth() (2px lúc đầu → tay nắm thật 4px, lệch
+        # khỏi khe 2px giữa hai pane).
+        splitter.setHandleWidth(_SPLITTER_HANDLE_PX)
         splitter.setStyleSheet(
-            f"QSplitter::handle {{ background: {COLOR_BORDER}; border-radius: 1px; }}"
+            f"QSplitter::handle {{ background: {COLOR_TEXT_MUTED};"
+            f" border-radius: 1px; width: {_SPLITTER_HANDLE_PX}px; }}"
             f"QSplitter::handle:hover {{ background: {COLOR_ACCENT}; }}"
         )
         layout.addWidget(splitter, 1)
@@ -4690,10 +4883,20 @@ class SecretFileScanScreen(ScreenContent):
         self.lbl_preview_empty.setWordWrap(True)
         self.preview_stack.addWidget(self.lbl_preview_empty)  # trang 0
         self.pdf_viewer = PdfViewerWidget()
+        self.pdf_viewer.use_compact_toolbar()
         self.preview_stack.addWidget(self.pdf_viewer)  # trang 1
 
-        # Nút thao tác trên file đang xem đặt NGAY CẠNH thanh điều hướng trang
-        # của khung xem trước (thay vì chiếm một hàng header riêng).
+        self.btn_preview_confirm_secret = QPushButton("Xác nhận mật")
+        self.btn_preview_confirm_secret.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_preview_confirm_secret.setStyleSheet(
+            self._preview_action_btn_qss(COLOR_RED, "#bd2130")
+        )
+        self.btn_preview_confirm_secret.setToolTip(
+            "Xác nhận ngay theo độ mật đã nhận diện. Lưu lựa chọn đến khi file thay đổi."
+        )
+        self.btn_preview_confirm_secret.setEnabled(False)
+        self.btn_preview_confirm_secret.clicked.connect(self._preview_confirm_secret_clicked)
+        self.pdf_viewer.add_toolbar_widget(self.btn_preview_confirm_secret)
         self.btn_preview_not_secret = QPushButton("Không phải mật")
         self.btn_preview_not_secret.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_preview_not_secret.setStyleSheet(
@@ -4788,7 +4991,7 @@ class SecretFileScanScreen(ScreenContent):
         """Nút gọn trong thanh công cụ 32px của khung xem trước PDF."""
         return (
             f"QPushButton {{ background: {bg}; color: white; border: none;"
-            f" padding: 0 10px; border-radius: 4px;"
+            f" padding: 0 6px; border-radius: 4px;"
             f" font: 600 12px '{FONT_UI}'; min-height: 22px; max-height: 22px; }}"
             f"QPushButton:hover {{ background: {hover}; }}"
             f"QPushButton:disabled {{ background: #555; color: #aaa; }}"
@@ -6708,6 +6911,7 @@ class SecretFileScanScreen(ScreenContent):
                 #   - window: sạch trong cửa sổ cũ, còn trang → quét tiếp từ
                 #     trang window_offset+1 (scan_kwargs["page_start"]).
                 #   - full  : không có nguồn hợp lệ → quét toàn bộ bên dưới.
+                old_dicts = []
                 window_offset = 0
                 cont_fp: tuple[int, float] | None = None
                 if (
@@ -6884,6 +7088,21 @@ class SecretFileScanScreen(ScreenContent):
                     artifact_status = (
                         getattr(artifact, "status", "clean") or "clean"
                     )
+                    if (
+                        old_dicts and cont_fp == pre_stat and not source_unstable
+                        and all(d.get("suspected") for d in old_dicts)
+                        and (not matches or artifact_status == "suspected")
+                    ):
+                        prior = SecretScanMatch(**_mark_reused_match(dict(old_dicts[0])))
+                        from scanindex.core.secret_stamp_review import most_sensitive
+                        if not matches or most_sensitive([prior.keyword, matches[0].keyword]) == prior.keyword:
+                            if matches:
+                                prior.note += f"; Trang nghi mật khác: {matches[0].page_number}"
+                            prior.source_path, prior.relative_path = path, rel
+                            matches = artifact.matches = [prior]
+                            artifact.status = artifact_status = "suspected"
+                        elif window_offset:
+                            matches[0].note += f"; Trang nghi mật khác: {prior.page_number}"
                     if artifact_status == "unconfirmed":
                         file_log(
                             "Kết quả CHƯA XÁC NHẬN LightGBM (dương có cảnh báo) "
@@ -7519,6 +7738,8 @@ class SecretFileScanScreen(ScreenContent):
         if not isinstance(match, SecretScanMatch):
             return
         self._preview_current = match
+        self._preview_fp = ssp.review_fingerprint(match.source_path) if match.suspected else None
+        self._preview_convert_gen += 1
         self.lbl_preview_path.setText(match.source_path)
         self.lbl_preview_path.setToolTip(match.source_path)
         self._refresh_action_buttons()
@@ -7685,15 +7906,81 @@ class SecretFileScanScreen(ScreenContent):
         # Tự chuyển sang dòng kế (hoặc dòng cuối) như đã hứa trong tooltip.
         self._jump_to_successor(path, next_row)
 
+    @staticmethod
+    def _apply_manual_level(match, level):
+        match.suspected = False
+        match.keyword = level
+        match.note = f"Người dùng xác nhận {level}. {match.note}".strip()
+
+    def _preview_confirm_secret_clicked(self) -> None:
+        match = self._preview_current
+        fp = self._preview_fp
+        if not match or not match.suspected or not fp:
+            return
+        path = match.source_path
+        level = match.keyword if match.keyword in ssp.MANUAL_LEVELS else "MẬT"
+        key = _norm(path)
+        items = self._result_items_by_file.get(key, [])
+        if not items:
+            return
+        try:
+            ssp.confirm_secret(path, level, fp)
+        except OSError as exc:
+            QMessageBox.warning(self, "Không lưu được xác nhận", str(exc))
+            return
+        row = items[0].row()
+        with QSignalBlocker(self.table):
+            for check in items:
+                current = check.data(Qt.ItemDataRole.UserRole + 1)
+                if not current.suspected:
+                    continue
+                self._apply_manual_level(current, level)
+                cell = self.table.item(check.row(), 1)
+                cell.setText(level)
+                cell.setToolTip(level)
+                cell.setForeground(QColor(COLOR_RED))
+                note = self.table.item(check.row(), 8)
+                _clear_translatable_item(note)
+                note.setText(current.note)
+                note.setToolTip(current.note)
+        self._suspected_keys.discard(key)
+        self._apply_filter()
+        self._set_status(f"Đã xác nhận {level} — {match.relative_path}")
+        if not any(not self.table.isRowHidden(item.row()) for item in items):
+            self._next_visible_preview(row)
+
+    def _next_visible_preview(self, row):
+        from itertools import chain
+        row = max(0, min(row, self.table.rowCount()))
+        for i in chain(range(row, self.table.rowCount()), range(row - 1, -1, -1)):
+            if not self.table.isRowHidden(i):
+                self._select_result_row(i)
+                self._show_preview(i)
+                return
+        self._preview_current = None
+        self._preview_fp = None
+        self._preview_convert_gen += 1
+        self._set_preview_busy(False)
+        self.pdf_viewer.clear()
+        self.preview_stack.setCurrentIndex(0)
+        self.lbl_preview_path.clear()
+        self._set_preview_banner("", None)
+        self._refresh_action_buttons()
+
     def _preview_not_secret_clicked(self) -> None:
         if self._preview_current is None:
             return
         path = self._preview_current.source_path
         next_row = self._successor_row_snapshot(path)
+        row = self._first_row_of(path)
         self._mark_not_secret([path])
         if self._first_row_of(path) is not None:
             return  # bấm Hủy trong hộp thoại — không gỡ gì, không nhảy dòng
-        self._jump_to_successor(path, next_row)
+        if (self.status_filter.currentData() != _STATUS_FILTER_ALL
+                or self.filter_edit.text().strip()):
+            self._next_visible_preview(row or 0)
+        else:
+            self._jump_to_successor(path, next_row)
 
     def _successor_row_snapshot(self, path: str) -> int | str | None:
         """Chốt "dòng kế" của file trước khi bỏ dòng của nó khỏi bảng.
@@ -8150,6 +8437,10 @@ class SecretFileScanScreen(ScreenContent):
         # phải mật" và chưa đổi nội dung thì không bao giờ hiện lại.
         if self._not_secret.is_marked(match.source_path):
             return False
+        if match.suspected:
+            level = ssp.confirmed_level(match.source_path)
+            if level:
+                self._apply_manual_level(match, level)
         row = self.table.rowCount()
         self.table.insertRow(row)
         check_item = QTableWidgetItem()
@@ -8168,7 +8459,7 @@ class SecretFileScanScreen(ScreenContent):
         org_code = _effective_org_code(match)
         org_name = _effective_org_name(match)
         values = [
-            match.keyword,
+            match.display_keyword,
             match.relative_path,
             org_code,
             org_name,
@@ -8182,7 +8473,7 @@ class SecretFileScanScreen(ScreenContent):
             # Chỉ các cột thông tin được sửa tay mới nhận cờ editable; ô
             # không sửa được (File, Ngày, Trang, Chế độ) bỏ cờ để double-
             # click vẫn mở file bên ngoài như cũ.
-            if col in _EDITABLE_COLS:
+            if col in _EDITABLE_COLS and not (col == 1 and match.suspected):
                 item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
             else:
                 item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
@@ -8199,7 +8490,7 @@ class SecretFileScanScreen(ScreenContent):
             if col not in (7, 8):
                 item.setToolTip(match.source_path if col == 2 else value)
             if col == 1:
-                item.setForeground(QColor(COLOR_RED))
+                item.setForeground(QColor("#AA7800" if match.suspected else COLOR_RED))
             if missing:
                 item.setForeground(QColor(COLOR_TEXT_SECONDARY))
             self.table.setItem(row, col, item)
@@ -8239,10 +8530,12 @@ class SecretFileScanScreen(ScreenContent):
         if match.source_path:
             key = _norm(match.source_path)
             self._result_file_keys.add(key)
+            if match.suspected:
+                self._suspected_keys.add(key)
             self._result_items_by_file.setdefault(key, []).append(check_item)
         terms = self.filter_edit.text().strip().lower().split()
         haystack = self._row_filter_text(row) if terms else ""
-        visible = all(term in haystack for term in terms)
+        visible = self._status_visible(match) and all(term in haystack for term in terms)
         if not visible:
             self.table.setRowHidden(row, True)
         else:
@@ -8316,6 +8609,9 @@ class SecretFileScanScreen(ScreenContent):
             text = translations.localize_text(
                 f"Tổng: {files} văn bản mật ({rows} dòng)"
             )
+        if self._suspected_keys:
+            count = len(self._suspected_keys)
+            text = f"Xác nhận: {files - count} · Nghi mật: {count}"
         if visible != rows:
             text += translations.localize_text(
                 f" — đang lọc: hiện {visible}/{rows} dòng"
@@ -8344,6 +8640,9 @@ class SecretFileScanScreen(ScreenContent):
         has_preview = self._preview_current is not None
         self.btn_preview_delete.setEnabled(has_preview)
         self.btn_preview_not_secret.setEnabled(has_preview)
+        self.btn_preview_confirm_secret.setEnabled(bool(
+            has_preview and self._preview_current.suspected and self._preview_fp
+        ))
 
     def _on_item_changed(self, item: QTableWidgetItem) -> None:
         if item.column() != 0:
@@ -8386,6 +8685,12 @@ class SecretFileScanScreen(ScreenContent):
         text = item.text().strip()
         if col == 1:
             match.keyword = text
+            # Đang lọc thì dòng vừa đổi độ mật có thể không còn khớp (cùng
+            # cách "Xác nhận mật" áp lại bộ lọc) — hoãn qua lượt sự kiện kế
+            # để editor của ô đóng xong trước khi dòng bị ẩn.
+            if (self.status_filter.currentData() != _STATUS_FILTER_ALL
+                    or self.filter_edit.text().strip()):
+                QTimer.singleShot(0, self._apply_filter)
         elif col == 3:
             match.org_code_override = text
             self._refresh_org_cells(item.row())
@@ -8489,6 +8794,15 @@ class SecretFileScanScreen(ScreenContent):
     # Lọc nhanh + sắp xếp
     # ------------------------------------------------------------------
 
+    def _status_visible(self, match) -> bool:
+        key = self.status_filter.currentData()
+        if key == _STATUS_FILTER_ALL:
+            return True
+        suspected = bool(getattr(match, "suspected", False))
+        if key == _STATUS_FILTER_SUSPECTED:
+            return suspected
+        return not suspected and _norm_level(getattr(match, "keyword", "")) == key
+
     def _apply_filter(self) -> None:
         """Bộ lọc nhanh: chỉ ẨN dòng không khớp — dữ liệu và "Xuất Excel"
         vẫn giữ toàn bộ danh sách (lọc chỉ thay đổi cách xem)."""
@@ -8497,7 +8811,9 @@ class SecretFileScanScreen(ScreenContent):
         self._visible_checked_rows = 0
         for r in range(self.table.rowCount()):
             haystack = self._row_filter_text(r) if terms else ""
-            visible = all(term in haystack for term in terms)
+            check = self.table.item(r, 0)
+            match = check.data(Qt.ItemDataRole.UserRole + 1) if check else None
+            visible = self._status_visible(match) and all(term in haystack for term in terms)
             self.table.setRowHidden(r, not visible)
             self._visible_result_rows += int(visible)
             if visible and id(self.table.item(r, 0)) in self._checked_row_ids:
@@ -8554,6 +8870,7 @@ class SecretFileScanScreen(ScreenContent):
                 self._visible_result_rows -= 1
             self.table.removeRow(r)
         self._result_file_keys.discard(key)
+        self._suspected_keys.discard(key)
         self._checked_paths.discard(key)
         if (
             self._preview_current is not None
@@ -8581,6 +8898,10 @@ class SecretFileScanScreen(ScreenContent):
         self._pending_progress = None
         self._checked_paths.clear()
         self._result_file_keys.clear()
+        self._suspected_keys.clear()
+        self.status_filter.setCurrentIndex(
+            self.status_filter.findData(_STATUS_FILTER_ALL)
+        )
         self._result_items_by_file.clear()
         self._checked_row_ids.clear()
         self._visible_checked_rows = 0
@@ -8621,7 +8942,8 @@ class SecretFileScanScreen(ScreenContent):
         updated = int(payload.get("updated") or 0)
         kept_old = int(payload.get("kept_old") or 0)
         app_version = str(payload.get("app_version") or "")
-        found = self.table.rowCount()
+        suspected = sum(m.suspected for m in self._current_matches())
+        found = self.table.rowCount() - suspected
         # Thông tin minh chứng lượt quét — đặt TRƯỚC _set_running_ui vì điều
         # kiện bật nút xuất có tính đến nó (quét 0 phát hiện vẫn xuất được).
         self._last_scan_summary = {
@@ -8642,6 +8964,7 @@ class SecretFileScanScreen(ScreenContent):
             "kept_old": kept_old,
             "stop_reason": str(payload.get("stop_reason") or ""),
             "found": found,
+            "suspected": suspected,
             "app_version": app_version,
         }
         self._set_running_ui(False)
@@ -8681,6 +9004,8 @@ class SecretFileScanScreen(ScreenContent):
             )
             if inherited_rows:
                 detail += f"; {inherited_rows} dòng kế thừa chưa cập nhật"
+        if suspected:
+            detail += f", {suspected} dòng nghi mật cần kiểm tra"
         self._set_status(
             f"{prefix}: {detail}, phát hiện {found} dòng mật, lỗi {failures}"
         )
@@ -8764,6 +9089,10 @@ class SecretFileScanScreen(ScreenContent):
         if item.column() == 0:
             return  # double-click vào ô checkbox: chỉ check, không mở file
         source_path = item.data(Qt.ItemDataRole.UserRole)
+        match = item.data(Qt.ItemDataRole.UserRole + 1)
+        if isinstance(match, SecretScanMatch) and match.suspected:
+            self._show_preview(item.row())
+            return
         if source_path and os.path.exists(source_path):
             QDesktopServices.openUrl(QUrl.fromLocalFile(source_path))
 
@@ -8851,6 +9180,19 @@ class SecretFileScanScreen(ScreenContent):
                 "Chưa có văn bản mật nào được phát hiện để sao chép.",
             )
             return
+        suspected = sum(m.suspected for m in matches)
+        if suspected:
+            answer = QMessageBox.question(
+                self, "Sao chép tài liệu",
+                f"Có {suspected} dòng nghi mật. Sao chép cả các file nghi mật?\n"
+                "Chọn Không để chỉ sao chép file đã xác nhận.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+                | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.No,
+            )
+            if answer == QMessageBox.StandardButton.Cancel:
+                return
+            if answer == QMessageBox.StandardButton.No:
+                matches = [m for m in matches if not m.suspected]
         plan = build_secret_copy_plan(matches)
         if not plan:
             return

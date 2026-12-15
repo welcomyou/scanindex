@@ -2120,3 +2120,57 @@ class NotSecretMarks:
             # Không chặn luồng người dùng chỉ vì không ghi được dấu; lượt
             # quét sau sẽ hiện lại dòng này (an toàn hướng "hiện thừa").
             pass
+
+
+MANUAL_LEVELS = ("MẬT", "TỐI MẬT", "TUYỆT MẬT")
+
+
+def review_fingerprint(path):
+    try:
+        st = os.stat(path)
+        return st.st_size, st.st_mtime_ns
+    except OSError:
+        return None
+
+
+def _confirmation_path(path):
+    key = hashlib.sha256(_norm_path(path).encode("utf-8")).hexdigest()
+    return os.path.join(progress_dir(), "confirmed", key + ".json")
+
+
+def confirmed_level(path):
+    """Only apply an explicit decision to an unchanged suspected file."""
+    try:
+        with open(_confirmation_path(path), encoding="utf-8") as stream:
+            record = json.load(stream)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict) or record.get("level") not in MANUAL_LEVELS:
+        return None
+    fp = review_fingerprint(path)
+    if fp and record.get("fp") == list(fp):
+        return record["level"]
+    return None
+
+
+def confirm_secret(path, level, fingerprint):
+    import tempfile
+
+    if level not in MANUAL_LEVELS:
+        raise ValueError(level)
+    target = _confirmation_path(path)
+    folder = os.path.dirname(target)
+    os.makedirs(folder, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as tmp:
+        name = tmp.name
+    try:
+        with open(name, "w", encoding="utf-8") as stream:
+            json.dump({"fp": fingerprint, "level": level, "at": _now()}, stream)
+        if not fingerprint or review_fingerprint(path) != fingerprint:
+            raise OSError("File đã thay đổi hoặc không còn đọc được. Hãy mở lại file để kiểm tra.")
+        os.replace(name, target)
+    finally:
+        try:
+            os.unlink(name)
+        except FileNotFoundError:
+            pass

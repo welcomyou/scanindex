@@ -16,9 +16,10 @@ import pytest
 pytest.importorskip("PySide6")
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QMessageBox, QSplitter
 
 from scanindex.infra import translations
+from scanindex.ui import theme
 from scanindex.ui.screens import secret_file_scan_screen as ui
 
 
@@ -607,3 +608,25 @@ obj._run_worker(str(folder),False,None,'thorough_cont',0)
     after = ui.ssp.run_history_for_folder(str(folder))
     assert len(after) == 1 and after[0]["run_id"] == before[0]["run_id"]
     assert not os.path.exists(ui.ssp.journal_path(str(folder), "thorough_cont"))
+
+
+def test_splitter_handle_fills_the_gap_between_panes(screen, qapp):
+    """Tay nắm kéo bảng / khung xem trước: độ dày thật của tay nắm (Qt lấy từ
+    QSS) phải đúng bằng khe layout (setHandleWidth). Stylesheet toàn cục ép
+    `QSplitter::handle {width: 3px}` đè lên setHandleWidth() — tay nắm 2px cũ
+    từng là 4px thật và đè lệch lên mép hai pane."""
+    previous_stylesheet = qapp.styleSheet()
+    qapp.setStyleSheet(theme.APP_STYLESHEET)
+    try:
+        screen.show()
+        qapp.processEvents()
+        splitter = screen.findChild(QSplitter)
+        left, right, handle = (splitter.widget(0), splitter.widget(1),
+                               splitter.handle(1))
+        assert splitter.handleWidth() == ui._SPLITTER_HANDLE_PX
+        assert handle.width() == ui._SPLITTER_HANDLE_PX
+        assert right.x() - (left.x() + left.width()) == ui._SPLITTER_HANDLE_PX
+        assert handle.x() == left.x() + left.width()
+        assert handle.x() + handle.width() == right.x()
+    finally:
+        qapp.setStyleSheet(previous_stylesheet)
