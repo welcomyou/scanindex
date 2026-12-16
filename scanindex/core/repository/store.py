@@ -21,6 +21,8 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from scanindex.infra import slow_delete
+
 from . import constants as C
 
 
@@ -197,20 +199,26 @@ class ArchiveStore:
         for sub in (
             self.archive_path / C.PDF_SUBDIR,
         ):
+            # Thư mục PDF của kho: khi bật xóa chậm, dời CẢ thư mục sang rác
+            # (một thao tác — janitor xóa dần ở nền) thay vì xóa hàng nghìn PDF
+            # dồn dập, dễ khiến app bị block. Dời không được (hiếm: có PDF đang
+            # mở) hoặc đang tắt xóa chậm → giữ đúng hành vi cũ.
             try:
-                if sub.is_dir():
+                if sub.is_dir() and not slow_delete.retire_tree(str(sub)):
                     shutil.rmtree(sub, ignore_errors=True)
             except OSError:
                 pass
         # Wipe every tantivy generation (current + legacy) — reset is the
         # one explicitly destructive path, so stale v1 folders must go too.
         if self.archive_path.exists():
-            for entry in self.archive_path.iterdir():
+            # list(): dời thư mục ngay trong lúc duyệt có thể làm scandir bỏ sót mục.
+            for entry in list(self.archive_path.iterdir()):
                 if not entry.is_dir():
                     continue
                 if entry.name == C.TANTIVY_SUBDIR or entry.name in C.LEGACY_TANTIVY_SUBDIRS \
                         or entry.name.startswith(C.TANTIVY_SUBDIR + "."):
-                    shutil.rmtree(entry, ignore_errors=True)
+                    if not slow_delete.retire_tree(str(entry)):
+                        shutil.rmtree(entry, ignore_errors=True)
         self.ensure_folders()
 
     def reset_archive_data(self) -> None:

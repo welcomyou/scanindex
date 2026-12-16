@@ -111,6 +111,30 @@ rename `settings-1.1.4.ini` → `settings-1.1.5.ini`, `repository-1.1.4.db` →
 
 ---
 
+## Ký số exe & version info
+
+Mỗi bản build tự nhúng VERSIONINFO (`ProductName` / `FileVersion` /
+`OriginalFilename` = ScanIndex) qua `scripts/exe_version_info.py` — Properties
+của file exe hiện đúng tên sản phẩm và số phiên bản. Muốn ghi thêm
+`CompanyName` / `LegalCopyright`, đặt `SCANINDEX_PUBLISHER` /
+`SCANINDEX_COPYRIGHT` trước khi build.
+
+Ký số Authenticode là bước **tuỳ chọn** (`scripts/sign_portable.ps1`, gọi từ
+`build_portable.bat`): chưa đặt biến môi trường chứng thư thì in `[SKIP]` và
+build chạy tiếp như cũ (exe không ký — "Unknown publisher"). Đã đặt mà ký
+không được thì build **fail**, không âm thầm phát hành bản không ký.
+
+| Biến môi trường | Ý nghĩa |
+|---|---|
+| `SCANINDEX_SIGN_PFX` | đường dẫn file `.pfx` (kèm `SCANINDEX_SIGN_PFX_PASSWORD` nếu có mật khẩu) |
+| `SCANINDEX_SIGN_THUMBPRINT` | thumbprint SHA-1 của chứng thư trong store (USB token / smart card) |
+| `SCANINDEX_SIGN_TIMESTAMP` | URL TSA, mặc định `http://timestamp.digicert.com`; đặt `none` trên máy build không có Internet |
+
+Muốn ký trong GitHub Actions thì thêm secret tương ứng và khai báo ở phần
+`env` của `release.yml` (hiện CI chưa ký).
+
+---
+
 ## Khi đổi DB schema (BẮT BUỘC 3 bước)
 
 Khi release có thay đổi cấu trúc database (thêm/xóa cột, đổi table), **phải làm

@@ -50,6 +50,7 @@ from scanindex.ui.model_manager import (
 )
 
 from scanindex.infra import translations
+from scanindex.infra import slow_delete
 from scanindex.infra.translations import get_text
 from scanindex.infra import paths as portable_utils
 from scanindex.infra.paths import get_resource_path
@@ -1131,6 +1132,8 @@ class MainWindow(QMainWindow):
             "doc_types": doc_type_defaults,
             "catalogs": catalog_defaults,
             "theme": ACTIVE_THEME,
+            "slow_delete": True,   # giới hạn tốc độ xóa file (tránh bị block)
+            "slow_delete_rate": str(slow_delete.DEFAULT_RATE),
         }
 
         if os.path.exists(settings_path):
@@ -1140,6 +1143,14 @@ class MainWindow(QMainWindow):
                     translations.set_lang(self.current_language)
                     theme_val = str(self.config["General"].get("Theme", ACTIVE_THEME)).strip().lower()
                     self._saved["theme"] = "light" if theme_val == "light" else "dark"
+                    self._saved["slow_delete"] = self.config["General"].getboolean(
+                        "SlowDelete", True
+                    )
+                    self._saved["slow_delete_rate"] = str(
+                        slow_delete.clamp_rate(
+                            self.config["General"].get("SlowDeleteRate", "")
+                        )
+                    )
 
                 if "OCR" in self.config:
                     self._saved["w_page"] = self.config["OCR"].get("WaitPerPage", "1.0")
@@ -1236,6 +1247,17 @@ class MainWindow(QMainWindow):
                 self.log(get_text("msg_settings_loaded", settings_path))
             except Exception as e:
                 self.log(f"Failed to load settings: {e}", LOG_ERROR)
+        # Đẩy xuống lớp xóa dùng chung cả khi settings lỗi (lúc đó là mặc định)
+        # — cleanup temp lúc khởi động chạy ngay sau đây và phải tôn trọng nó.
+        self._apply_slow_delete_settings()
+
+    def _apply_slow_delete_settings(self):
+        """Có hiệu lực ngay, không cần khởi động lại."""
+        slow_delete.configure(
+            bool(self._saved.get("slow_delete", True)),
+            int(self._saved.get("slow_delete_rate", slow_delete.DEFAULT_RATE)),
+        )
+
     def _apply_settings_to_ui(self):
         s = self._saved
         model_name = s["model"]
@@ -1261,6 +1283,8 @@ class MainWindow(QMainWindow):
             zip_include_canonical=s.get("zip_include_canonical", True),
             skip_duplicate_docs=s.get("skip_duplicate_docs", True),
             secret_file_workers=s.get("secret_file_workers", "2"),
+            slow_delete=s.get("slow_delete", True),
+            slow_delete_rate=s.get("slow_delete_rate", str(slow_delete.DEFAULT_RATE)),
         )
 
         self.log_panel.set_verbose(s["verbose"])
@@ -1297,10 +1321,18 @@ class MainWindow(QMainWindow):
         self.config["SecretScan"]["MaxFileWorkers"] = str(val_sfw)
         self._saved["secret_file_workers"] = str(val_sfw)
 
+        # Xóa file theo nhịp: rate ép về 1..MAX_RATE (ô nhập là text tự do).
+        self._saved["slow_delete"] = bool(vals.get("slow_delete", True))
+        self._saved["slow_delete_rate"] = str(
+            slow_delete.clamp_rate(vals.get("slow_delete_rate", ""))
+        )
+
         new_theme = "light" if str(vals.get("theme", "dark")).lower() == "light" else "dark"
         self.config["General"] = {
             "Language": self.current_language,
             "Theme": new_theme,
+            "SlowDelete": str(self._saved["slow_delete"]),
+            "SlowDeleteRate": self._saved["slow_delete_rate"],
         }
         theme_changed = new_theme != ACTIVE_THEME
         self._saved["theme"] = new_theme
@@ -1394,6 +1426,7 @@ class MainWindow(QMainWindow):
             self.log(get_text("msg_settings_saved", settings_path))
         except Exception as e:
             self.log(f"Failed to save settings: {e}", LOG_ERROR)
+        self._apply_slow_delete_settings()
 
         if theme_changed:
             QMessageBox.information(

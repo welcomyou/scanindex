@@ -2,6 +2,14 @@
 language = vi
 ; Giao diện: dark (mặc định) hoặc light. Đổi xong khởi động lại app để áp dụng.
 theme = dark
+; SlowDelete = giới hạn tốc độ xóa file (mặc định True). Phần mềm giới hạn số
+; file xóa mỗi giây và dọn cache/temp ở nền theo nhịp đó, để không bị block
+; khi xóa nhiều file dồn dập. SlowDeleteRate = số file xóa tối đa mỗi giây
+; (1–1000, mặc định 20); vẫn bị block thì giảm, xóa chậm quá thì tăng.
+; Biến môi trường SCANINDEX_SLOW_DELETE=0/1 và SCANINDEX_SLOW_DELETE_RATE
+; (nếu đặt) override hai key này.
+slowdelete = True
+slowdeleterate = 20
 
 [OCR]
 waitperpage = 1

@@ -28,35 +28,17 @@ Các màn hình UI chính:
 
 ## Lưu ý bản quyền: Google ScreenAI
 
-ScanIndex hiện dựa vào một runtime component thuộc hệ sinh thái Google/Chrome:
+**Bản portable trên GitHub Releases đã bao gồm thư viện Chrome ScreenAI**
+(`chrome_screen_ai.dll`) để nhận dạng văn bản ngoại tuyến. Người dùng bản này
+không cần tải riêng ScreenAI khi chạy lần đầu.
 
-- **Chrome ScreenAI** — DLL/runtime OCR, được lấy qua
-  [scanindex/core/ocr/screen_ai_downloader.py](scanindex/core/ocr/screen_ai_downloader.py)
-  (tải trực tiếp từ Google CDN, verify SHA256 theo updater XML của Google + chữ ký
-  Authenticode) hoặc copy từ thư mục Chrome local, dùng để OCR offline.
+Chrome ScreenAI là thành phần của bên thứ ba, nằm ngoài phạm vi giấy phép
+của ScanIndex. Việc đóng gói kèm thư viện không cấp thêm quyền sử dụng,
+phân phối lại hoặc thương mại hóa ScreenAI.
 
-Component này **không thuộc sở hữu của dự án ScanIndex** và không được cấp
-license bởi README này. Google, Chrome, ScreenAI và các binary/model liên quan
-thuộc quyền sở hữu/điều khoản của Google LLC hoặc các bên cấp phép tương ứng.
-Cơ chế tải/copy trong repo chỉ kiểm tra nguồn gốc và tính toàn vẹn file; việc
-verify SHA256 hoặc Authenticode **không tạo thêm quyền sử dụng, phân phối hoặc
-thương mại hóa** component đó.
-
-### Chính sách phân phối (bắt buộc)
-
-- **Repo GitHub và bản release chỉ chứa source code + downloader.** KHÔNG đính
-  kèm `chrome_screen_ai.dll`, model ScreenAI, hay bất kỳ binary/model nào của
-  Google vào release assets, archive portable, hoặc kho khác. Người dùng cuối
-  tự tải component từ Google CDN qua downloader khi chạy lần đầu (giống cơ chế
-  component updater của Chrome).
-- Bản portable build cục bộ (có sẵn ScreenAI) chỉ dùng **cá nhân/nội bộ**.
-
-Dự án này được dùng cho **quy trình số hóa tài liệu nội bộ, không thương mại**.
-Không dùng bản portable/release chứa ScreenAI để bán lại, cung cấp dịch vụ
-thương mại, SaaS, hoặc phân phối như một sản phẩm công khai khi chưa có đánh
-giá pháp lý và quyền sử dụng/phân phối phù hợp từ Google. Nếu cần triển khai
-thương mại, hãy thay engine Google/Chrome bằng engine có license rõ ràng cho
-mục đích đó, hoặc xin quyền sử dụng riêng.
+Dự án phục vụ **số hóa tài liệu nội bộ, không thương mại**. Trước khi phân
+phối lại bản có chứa ScreenAI hoặc sử dụng cho mục đích thương mại, cần
+xác nhận có đủ quyền theo các điều khoản áp dụng của Google.
 
 Người vận hành cần tự bảo đảm việc sử dụng phù hợp với
 [Google Terms of Service](https://policies.google.com/terms) và

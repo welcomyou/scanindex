@@ -86,6 +86,7 @@ from scanindex.ui.theme import (
     indicator_png,
 )
 from scanindex.infra import translations
+from scanindex.infra import slow_delete
 
 
 SUPPORTED_EXTS = {".pdf", ".png", ".jpg", ".jpeg", ".doc", ".docx"}
@@ -3855,13 +3856,15 @@ def _clear_translatable_item(item) -> None:
 
 def _permanent_delete(path: str) -> None:
     """Xóa vĩnh viễn MỘT file: không qua thùng rác, gỡ read-only, chịu
-    đường dẫn dài (>260 ký tự) qua tiền tố \\\\?\\ ."""
+    đường dẫn dài (>260 ký tự) qua tiền tố \\\\?\\ . Lần xóa từng file đi qua
+    nhịp chung của ``slow_delete``: xóa hàng loạt tài liệu ngoài thư mục app
+    là thao tác dễ khiến app bị block nhất."""
     p = os.path.abspath(path)
     long_p = "\\\\?\\" + p
     if not os.path.exists(p) and not os.path.exists(long_p):
         raise FileNotFoundError("file không còn tồn tại trên đĩa")
     try:
-        os.remove(p)
+        slow_delete.remove_file(p)
         return
     except PermissionError:
         # Windows: file read-only → gỡ thuộc tính rồi thử lại.
@@ -3873,7 +3876,7 @@ def _permanent_delete(path: str) -> None:
         pass
     # Lần hai: sau khi gỡ read-only, hoặc qua \\?\ cho đường dẫn dài.
     try:
-        os.remove(p)
+        slow_delete.remove_file(p)
     except OSError:
         os.remove(long_p)
 
@@ -4474,9 +4477,11 @@ class SecretFileScanScreen(ScreenContent):
         # Lượt "Sao chép file mật" đang chạy (một lượt mỗi lần, nền thread).
         self._copy_running = False
         # PDF tạm cho preview chỉ là cache phiên — xoá sạch của lần chạy trước.
-        shutil.rmtree(
-            os.path.join(get_base_dir(), "temp", "secret_scan_preview"),
-            ignore_errors=True,
+        # Qua slow_delete: cả thư mục được dời sang rác rồi xóa dần ở nền (lượt
+        # quét lớn để lại hàng nghìn file; xóa dồn dập lúc mở màn hình dễ khiến
+        # app bị block).
+        slow_delete.rmtree_async(
+            os.path.join(get_base_dir(), "temp", "secret_scan_preview")
         )
         self._build_ui()
         self._status_changed.connect(self._queue_status)
@@ -8051,6 +8056,10 @@ class SecretFileScanScreen(ScreenContent):
         items = self._result_items_by_file.get(_norm(path), [])
         return min((item.row() for item in items), default=None)
 
+    # Xóa theo nhịp chỉ hiện hộp thoại chờ khi danh sách dài: lô nhỏ xóa xong
+    # trong khoảng chờ này nên giữ hành vi cũ (không nhấp nháy hộp thoại).
+    _DELETE_DIALOG_DELAY_S = 0.4
+
     def _delete_files(self, paths: list[str]) -> None:
         targets = list(dict.fromkeys(p for p in paths if p))
         if not targets:
@@ -8066,41 +8075,119 @@ class SecretFileScanScreen(ScreenContent):
             "Xóa vĩnh viễn",
         ):
             return
-        deleted = 0
-        errors: list[str] = []
-        for path in targets:
-            # fitz giữ handle file đang xem → phải thả trước khi xóa.
-            if (
-                self._preview_current is not None
-                and _norm(self._preview_current.source_path) == _norm(path)
-            ):
-                self.pdf_viewer.release_file_handles()
-            try:
-                _permanent_delete(path)
-            except OSError as exc:
-                errors.append(f"{path}\n→ {exc}")
-            else:
-                deleted += 1
-                self._remove_file_rows(path)
+        # fitz giữ handle file đang xem → phải thả trước khi xóa.
+        if self._preview_current is not None and any(
+            _norm(self._preview_current.source_path) == _norm(path)
+            for path in targets
+        ):
+            self.pdf_viewer.release_file_handles()
+        deleted: list[str] = []
+        errors: list[tuple[str, OSError]] = []
+        # Xóa ở thread nền: bật "xóa chậm" thì mỗi file phải chờ đến lượt
+        # (nhịp chung toàn app) — không được đóng băng UI trong lúc đó.
+        worker = threading.Thread(
+            target=self._delete_worker,
+            args=(targets, deleted, errors),
+            daemon=True,
+            name="secret-delete-files",
+        )
+        worker.start()
+        worker.join(self._DELETE_DIALOG_DELAY_S)
+        if worker.is_alive():
+            self._wait_delete_worker(worker, len(targets), deleted, errors)
+        for path in deleted:
+            self._remove_file_rows(path)
         if deleted:
             self.log_message.emit(
-                f"Quét file mật: đã xóa vĩnh viễn {deleted} file khỏi đĩa.",
+                f"Quét file mật: đã xóa vĩnh viễn {len(deleted)} file khỏi đĩa.",
                 "success",
             )
         if errors:
+            details = [f"{path}\n→ {exc}" for path, exc in errors]
             self._show_path_errors(
                 translations.localize_text(
                     f"Không xóa được {len(errors)}/{len(targets)} file "
                     "(dòng tương ứng được giữ lại):"
                 ),
-                errors,
+                details,
             )
             self.log_message.emit(
                 f"Quét file mật: {len(errors)} file xóa lỗi — "
-                + " | ".join(e.replace("\n", " ") for e in errors),
+                + " | ".join(d.replace("\n", " ") for d in details),
                 "err",
             )
         self._refresh_totals()
+
+    def _delete_worker(
+        self,
+        targets: list[str],
+        deleted: list[str],
+        errors: list[tuple[str, OSError]],
+    ) -> None:
+        """Xóa ở thread nền — KHÔNG đụng vào widget; luồng UI đọc
+        ``deleted``/``errors`` sau khi thread dừng."""
+        for path in targets:
+            try:
+                _permanent_delete(path)
+            except OSError as exc:
+                errors.append((path, exc))
+            else:
+                deleted.append(path)
+
+    def _wait_delete_worker(
+        self,
+        worker: threading.Thread,
+        total: int,
+        deleted: list[str],
+        errors: list[tuple[str, OSError]],
+    ) -> None:
+        """Chờ thread xóa mà UI vẫn phản hồi; hộp thoại báo tiến độ.
+
+        Chỉ trả về sau khi thread đã DỪNG — caller dựa vào đó để đọc kết quả
+        cuối (vd. `_preview_delete_clicked` nhảy sang dòng kế)."""
+        dlg = QProgressDialog(self)
+        dlg.setWindowTitle(translations.localize_text("Đang xóa vĩnh viễn file"))
+        dlg.setCancelButton(None)
+        dlg.setAutoClose(False)
+        dlg.setAutoReset(False)
+        dlg.setRange(0, max(1, total))
+        dlg.setWindowModality(Qt.WindowModality.WindowModal)
+
+        def _refresh() -> None:
+            done = len(deleted) + len(errors)
+            dlg.setValue(done)
+            dlg.setLabelText(
+                translations.localize_text(
+                    f"Đang xóa vĩnh viễn {done}/{total} file theo nhịp...\n"
+                    "Danh sách dài sẽ mất thêm ít phút. "
+                    "Vui lòng chờ — không tắt ứng dụng."
+                )
+            )
+
+        _refresh()
+        dlg.show()
+        # Không nhận parent: hết hàm thì QTimer/QEventLoop được giải phóng theo
+        # wrapper Python, không rò mỗi lần xóa.
+        loop = QEventLoop()
+        poll = QTimer()
+        poll.setInterval(100)
+
+        def _check_done() -> None:
+            _refresh()
+            if not worker.is_alive():
+                loop.quit()
+
+        poll.timeout.connect(_check_done)
+        poll.start()
+        try:
+            loop.exec()
+        finally:
+            poll.stop()
+            # autoClose đang tắt nên reset() không tự ẩn — phải ẩn tường minh
+            # để hộp thoại không còn nằm đè sau khi _delete_files trả về.
+            dlg.hide()
+            dlg.reset()
+            dlg.deleteLater()
 
     def _mark_not_secret(self, paths: list[str]) -> None:
         targets = list(dict.fromkeys(p for p in paths if p))

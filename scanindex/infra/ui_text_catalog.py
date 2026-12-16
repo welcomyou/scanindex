@@ -92,6 +92,8 @@ UI_TEXT_PAIRS: tuple[tuple[str, str], ...] = (
     ("Permanently delete files?", "Xóa vĩnh viễn file?"),
     ("{} files will be PERMANENTLY deleted from disk:\n• NOT via the Recycle Bin — this CANNOT be undone.\n• Files locked by another program will fail and keep their rows.", "Sẽ XÓA VĨNH VIỄN {} file khỏi đĩa:\n• KHÔNG qua thùng rác — KHÔNG thể hoàn tác.\n• File đang bị chương trình khác khóa sẽ báo lỗi và giữ nguyên dòng."),
     ("Permanently delete", "Xóa vĩnh viễn"),
+    ("Permanently deleting files", "Đang xóa vĩnh viễn file"),
+    ("Permanently deleting {} files at a paced rate...\nLong lists take a little longer. Please wait — do not close the app.", "Đang xóa vĩnh viễn {} file theo nhịp...\nDanh sách dài sẽ mất thêm ít phút. Vui lòng chờ — không tắt ứng dụng."),
     ("Confirm not classified?", "Xác nhận không phải văn bản mật?"),
     ("Confirm the {} files below are NOT classified documents?\n• Only removed from the list — files on disk are NOT deleted.\n• Later scans skip them automatically; when a file's content\n  changes, its row reappears for review.", "Xác nhận {} file dưới đây là KHÔNG phải văn bản mật?\n• Chỉ loại khỏi danh sách — KHÔNG xóa file trên đĩa.\n• Các lượt quét sau sẽ tự bỏ qua các file này; đến khi file\n  thay đổi nội dung thì dòng sẽ hiện lại để xem xét lại."),
     ("Confirm not classified", "Xác nhận không phải mật"),

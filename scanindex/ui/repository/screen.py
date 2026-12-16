@@ -31,7 +31,6 @@ import html
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -71,6 +70,7 @@ from scanindex.ui.widgets.fuzzy_combobox import FuzzyComboBox
 from scanindex.ui.widgets.pdf_viewer_widget import PdfViewerWidget
 from scanindex.infra.paths import get_base_dir
 from scanindex.infra import translations
+from scanindex.infra import slow_delete
 
 from scanindex.core.repository import constants as C
 from scanindex.core.repository.store import ArchiveStore
@@ -372,11 +372,11 @@ class _ZipKhoParseWorker(QThread):
                     )
                 except ZipRoundtripError as e:
                     problems.append(f"{name}: ZIP hồ sơ không hợp lệ — {e}")
-                    shutil.rmtree(temp_root, ignore_errors=True)
+                    slow_delete.rmtree_async(temp_root, inplace_fallback=True)
                     continue
                 except Exception as e:
                     problems.append(f"{name}: không đọc được — {e}")
-                    shutil.rmtree(temp_root, ignore_errors=True)
+                    slow_delete.rmtree_async(temp_root, inplace_fallback=True)
                     continue
                 jobs.append({
                     "codes": codes,
@@ -390,13 +390,13 @@ class _ZipKhoParseWorker(QThread):
                 # Jobs parsed before the cancel are discarded — drop their
                 # extraction dirs too (already-deleted roots are no-ops).
                 for root in created_roots:
-                    shutil.rmtree(root, ignore_errors=True)
+                    slow_delete.rmtree_async(root, inplace_fallback=True)
                 return
             self.finished_ok.emit(jobs, problems)
         except Exception as e:
             import traceback
             for root in created_roots:
-                shutil.rmtree(root, ignore_errors=True)
+                slow_delete.rmtree_async(root, inplace_fallback=True)
             self.failed.emit(f"{e}\n{traceback.format_exc()}")
 
 
@@ -489,7 +489,7 @@ class _ZipKhoImportWorker(QThread):
         finally:
             for root in temp_roots:
                 if root:
-                    shutil.rmtree(root, ignore_errors=True)
+                    slow_delete.rmtree_async(root, inplace_fallback=True)
 
 
 class _LegacyZipCodesDialog(QDialog):
@@ -708,7 +708,7 @@ class _PrepareAddFileWorker(QThread):
             self.finished_ok.emit(results)
         except Exception as e:
             if self._work_dir is not None:
-                shutil.rmtree(self._work_dir, ignore_errors=True)
+                slow_delete.rmtree_async(self._work_dir, inplace_fallback=True)
             import traceback
             self.failed.emit(f"{e}\n{traceback.format_exc()}")
 
@@ -6636,12 +6636,12 @@ class RepositoryScreen(ScreenContent):
                 problems.append(
                     f"{job['zip_name']}: thiếu mã định danh / mã phông trong tên ZIP"
                 )
-                shutil.rmtree(job["temp_root"], ignore_errors=True)
+                slow_delete.rmtree_async(job["temp_root"], inplace_fallback=True)
             elif not job["docs"]:
                 problems.append(
                     f"{job['zip_name']}: không có văn bản PDF trong ZIP"
                 )
-                shutil.rmtree(job["temp_root"], ignore_errors=True)
+                slow_delete.rmtree_async(job["temp_root"], inplace_fallback=True)
             else:
                 kept.append(job)
         jobs = kept
@@ -6689,7 +6689,7 @@ class RepositoryScreen(ScreenContent):
         )
         if confirm != QMessageBox.StandardButton.Yes:
             for job in jobs:
-                shutil.rmtree(job["temp_root"], ignore_errors=True)
+                slow_delete.rmtree_async(job["temp_root"], inplace_fallback=True)
             return
 
         progress = QProgressDialog(
@@ -7524,7 +7524,7 @@ class RepositoryScreen(ScreenContent):
         def cleanup_temp(path_text: str = ""):
             if path_text:
                 try:
-                    shutil.rmtree(Path(path_text), ignore_errors=True)
+                    slow_delete.rmtree_async(Path(path_text), inplace_fallback=True)
                 except Exception:
                     pass
 

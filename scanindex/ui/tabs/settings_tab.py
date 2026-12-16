@@ -14,6 +14,8 @@ from scanindex.ui.theme import (
 from scanindex.ui.widgets.section_card import SectionCard
 from scanindex.ui.widgets.fuzzy_combobox import FuzzyComboBox
 from scanindex.infra import translations
+# Alias: `set_values` có tham số cùng tên `slow_delete` (khớp key của get_values).
+from scanindex.infra import slow_delete as _slow_delete
 
 
 class SettingsTab(QWidget):
@@ -49,6 +51,7 @@ class SettingsTab(QWidget):
         self._build_ocr_section()
         self._build_correction_section()
         self._build_logging_section()
+        self._build_slow_delete_section()
         self._build_archive_data_section()
         self._layout.addStretch()
 
@@ -205,6 +208,36 @@ class SettingsTab(QWidget):
         self.chk_verbose.setChecked(True)
         card.content_layout().addWidget(self.chk_verbose)
 
+        self._layout.addWidget(card)
+
+    def _build_slow_delete_section(self):
+        card = SectionCard(translations.get_text("sec_slow_delete"))
+
+        # Giới hạn tốc độ xóa file: xóa nhiều file dồn dập (dọn cache sau crash,
+        # xóa hàng loạt file mật) dễ khiến app bị block. Mặc định bật.
+        self.chk_slow_delete = QCheckBox(translations.get_text("chk_slow_delete"))
+        self.chk_slow_delete.setChecked(True)
+        self.chk_slow_delete.setToolTip(
+            translations.get_text("tooltip_slow_delete")
+        )
+        card.content_layout().addWidget(self.chk_slow_delete)
+
+        form = QFormLayout()
+        form.setSpacing(SP[1])
+        form.setContentsMargins(0, 0, 0, 0)
+
+        self.entry_slow_delete_rate = QLineEdit(str(_slow_delete.DEFAULT_RATE))
+        self.entry_slow_delete_rate.setFixedWidth(100)
+        self.entry_slow_delete_rate.setToolTip(
+            translations.get_text("tooltip_slow_delete_rate")
+        )
+        self.chk_slow_delete.toggled.connect(self.entry_slow_delete_rate.setEnabled)
+        self.lbl_slow_delete_rate = self._row_label(
+            translations.get_text("lbl_slow_delete_rate")
+        )
+        form.addRow(self.lbl_slow_delete_rate, self.entry_slow_delete_rate)
+
+        card.content_layout().addLayout(form)
         self._layout.addWidget(card)
 
     def _build_archive_data_section(self):
@@ -570,11 +603,17 @@ class SettingsTab(QWidget):
                    theme: str = "dark",
                    zip_include_canonical: bool = True,
                    skip_duplicate_docs: bool = True,
-                   secret_file_workers: str = "2"):
+                   secret_file_workers: str = "2",
+                   slow_delete: bool = True,
+                   slow_delete_rate: str = str(_slow_delete.DEFAULT_RATE)):
         self._wait_page_value = wait_page
         self._compare_value = compare_int
         self.entry_concurrency.setText(concurrency)
         self.entry_secret_file_workers.setText(secret_file_workers)
+        self.chk_slow_delete.setChecked(bool(slow_delete))
+        self.entry_slow_delete_rate.setText(
+            str(_slow_delete.clamp_rate(slow_delete_rate))
+        )
         self.combo_model.blockSignals(True)
         if model and self.combo_model.findText(model) < 0:
             self.combo_model.addItem(model)
@@ -615,6 +654,8 @@ class SettingsTab(QWidget):
             "compare_int": self._compare_value,
             "concurrency": self.entry_concurrency.text(),
             "secret_file_workers": self.entry_secret_file_workers.text(),
+            "slow_delete": self.chk_slow_delete.isChecked(),
+            "slow_delete_rate": self.entry_slow_delete_rate.text(),
             "export_workers": "1",
             "model": self.combo_model.currentText(),
             "correct": self.chk_correct_enabled.isChecked(),
@@ -662,6 +703,17 @@ class SettingsTab(QWidget):
         self.entry_secret_file_workers.setToolTip(
             translations.get_text("tooltip_secret_file_workers")
         )
+        if hasattr(self, "chk_slow_delete"):
+            self.chk_slow_delete.setText(translations.get_text("chk_slow_delete"))
+            self.chk_slow_delete.setToolTip(
+                translations.get_text("tooltip_slow_delete")
+            )
+            self.lbl_slow_delete_rate.setText(
+                translations.get_text("lbl_slow_delete_rate")
+            )
+            self.entry_slow_delete_rate.setToolTip(
+                translations.get_text("tooltip_slow_delete_rate")
+            )
         if hasattr(self, "lbl_lang"):
             self.lbl_lang.setText(translations.get_text("lbl_language"))
         if hasattr(self, "lbl_theme"):

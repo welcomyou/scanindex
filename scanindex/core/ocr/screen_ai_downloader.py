@@ -25,6 +25,8 @@ from urllib.error import URLError
 from urllib.parse import urlparse
 from xml.etree import ElementTree
 
+from scanindex.infra import slow_delete
+
 logger = logging.getLogger(__name__)
 
 COMPONENT_ID = "mfhmdacoffpmifoibamicehhklffanao"
@@ -706,7 +708,8 @@ def install_screen_ai(model_dir, status, progress_callback=None, log_callback=No
         # Move to final location
         final_dir = os.path.join(model_dir, version)
         if os.path.exists(final_dir):
-            shutil.rmtree(final_dir)
+            # Đường dẫn được shutil.move ghi đè ngay dưới đây → phải trống khi trả về.
+            slow_delete.rmtree_reusable(final_dir, ignore_errors=False)
         shutil.move(extract_dir, final_dir)
 
         lib_path = os.path.join(final_dir, lib_name)
@@ -730,7 +733,7 @@ def install_screen_ai(model_dir, status, progress_callback=None, log_callback=No
             os.remove(tmp_path)
         extract_dir = os.path.join(model_dir, "_temp_extract")
         if os.path.exists(extract_dir):
-            shutil.rmtree(extract_dir, ignore_errors=True)
+            slow_delete.rmtree_async(extract_dir, inplace_fallback=True)
 
 
 # ── CLI usage ──────────────────────────────────────────────────────────

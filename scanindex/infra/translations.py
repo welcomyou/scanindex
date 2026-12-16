@@ -182,6 +182,35 @@ The software prioritizes local processing when models and dependencies are insta
               "hồ sơ có chủ đích chứa cả bản gốc lẫn bản sao y — và tổng "
               "kết sau nhập sẽ báo đã lưu bao nhiêu bản trùng.",
     },
+    "sec_slow_delete": {
+        "en": "File deletion",
+        "vi": "Xóa file"
+    },
+    "chk_slow_delete": {
+        "en": "Limit file deletion speed (avoids getting blocked)",
+        "vi": "Giới hạn tốc độ xóa file (tránh bị block)"
+    },
+    "tooltip_slow_delete": {
+        "en": "When enabled (default), the app caps how many files it deletes "
+              "per second and clears its own cache/temp in the background at "
+              "that pace. Deleting many files in one quick burst can get the "
+              "app blocked, so this keeps it from happening. Turn off only if "
+              "you need deletes to finish instantly.",
+        "vi": "Khi bật (mặc định), phần mềm giới hạn số file xóa mỗi giây và "
+              "dọn cache/thư mục tạm ở nền theo nhịp đó. Xóa nhiều file dồn "
+              "dập trong thời gian ngắn dễ khiến phần mềm bị block, nên giới "
+              "hạn tốc độ để tránh điều đó. Chỉ tắt nếu cần xóa xong tức thì.",
+    },
+    "lbl_slow_delete_rate": {
+        "en": "Max files deleted per second:",
+        "vi": "Số file xóa tối đa mỗi giây:"
+    },
+    "tooltip_slow_delete_rate": {
+        "en": "1–1000. If the app still gets blocked while deleting, lower "
+              "this value; if deletes feel too slow, raise it.",
+        "vi": "Từ 1 đến 1000. Nếu vẫn bị block khi xóa thì giảm xuống; "
+              "nếu xóa chậm quá thì tăng lên.",
+    },
     "chk_export": {
         "en": "Word export",
         "vi": "Xuất Word"

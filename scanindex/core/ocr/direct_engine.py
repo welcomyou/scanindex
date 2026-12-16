@@ -1040,11 +1040,16 @@ def _norm_path_key(path: str) -> str:
 
 
 def _deferred_rmtree(path: str) -> bool:
-    import shutil
+    from scanindex.infra import slow_delete
 
     try:
         if os.path.isdir(path):
-            shutil.rmtree(path)
+            # Bật xóa chậm: lease bên trên đã bảo đảm không còn request sống
+            # dưới `path`, nên dời CẢ cây sang rác (một thao tác) rồi janitor
+            # xóa dần ở nền — tick của janitor admission không bị chặn. Dời
+            # không được (handle native còn mở) → xóa tại chỗ theo nhịp.
+            if not slow_delete.retire_tree(path, attempts=1):
+                slow_delete.rmtree(path, ignore_errors=False)
         deleted = not os.path.exists(path)
         if deleted:
             # Keep storage charged through cleanup deferred by K/P leases.

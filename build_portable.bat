@@ -145,6 +145,15 @@ if exist "%DIST_DIR%" (
 python -m PyInstaller "%SPEC_FILE%" --noconfirm --clean
 if errorlevel 1 goto :fail
 
+REM Optional Authenticode signing. Skipped (exit 0) unless a certificate is
+REM configured via SCANINDEX_SIGN_PFX / SCANINDEX_SIGN_THUMBPRINT; fails the
+REM build if a certificate IS configured but signing does not succeed.
+REM See scripts\sign_portable.ps1 for every variable it understands.
+echo.
+echo Signing executable (optional)...
+powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\sign_portable.ps1" -Exe "%CD%\%DIST_DIR%\%APP_NAME%.exe"
+if errorlevel 1 goto :fail
+
 echo.
 echo Copying portable runtime resources...
 echo   Filter: ONNX/current pipeline assets only. Legacy caches and training outputs are skipped.

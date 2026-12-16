@@ -17,7 +17,6 @@ import os
 import io
 import json
 import secrets
-import shutil
 import threading
 from datetime import datetime
 from dataclasses import dataclass, field, replace
@@ -29,6 +28,7 @@ from scanindex.core.digitization.dossier_model import (
     DocumentState,
     document_doc_dict,
 )
+from scanindex.infra import slow_delete
 
 logger = logging.getLogger(__name__)
 
@@ -53,10 +53,14 @@ def cleanup_stale_temp_dirs() -> int:
 
     Targets every `./temp/<prefix>*` for prefixes in `_STALE_TEMP_PREFIXES` —
     currently archive sessions (Số hóa lưu trữ) and secret-file-scan runs.
-    Best-effort: directories still locked by another process are retried with
-    ignore_errors. Returns the number of dirs successfully removed.
+    Best-effort, never blocks startup: goes through ``slow_delete`` because a
+    crashed session can hold thousands of page-cache files, and deleting that
+    many files in one burst right at launch can get the app blocked. Returns
+    the number of dirs gone after the call.
     """
     base = os.path.join(os.getcwd(), "temp")
+    # Rác còn sót từ lần chạy trước (app đóng giữa chừng khi janitor đang xóa).
+    slow_delete.resume_trash_roots()
     if not os.path.isdir(base):
         return 0
     removed = 0
@@ -70,11 +74,10 @@ def cleanup_stale_temp_dirs() -> int:
         path = os.path.join(base, name)
         if not os.path.isdir(path):
             continue
-        try:
-            shutil.rmtree(path, ignore_errors=False)
+        # Tên thư mục theo session_id là duy nhất, không tái sử dụng → dời
+        # không được (còn handle mở) thì janitor xóa những gì có ở nền.
+        if slow_delete.rmtree_async(path, inplace_fallback=True):
             removed += 1
-        except OSError:
-            shutil.rmtree(path, ignore_errors=True)
     return removed
 
 
@@ -318,10 +321,11 @@ class ArchiveSession:
     def cleanup_temp(self) -> None:
         """Remove the per-session temp dir. Safe to call repeatedly."""
         if self._temp_root and os.path.isdir(self._temp_root):
-            try:
-                shutil.rmtree(self._temp_root, ignore_errors=True)
-            except Exception:
-                pass
+            # Không chặn caller: bật xóa chậm thì cả thư mục được dời sang rác
+            # rồi xóa dần ở nền. Caller có thể giữ session_id và tạo lại đúng
+            # đường dẫn này → chỉ xóa những gì có NGAY LÚC NÀY, không xóa tại
+            # chỗ mù.
+            slow_delete.rmtree_async(self._temp_root, inplace_fallback=True)
         self._temp_root = None
 
     # ── new run ─────────────────────────────────────────────────────
@@ -439,12 +443,20 @@ class ArchiveSession:
             paths = list(self._ocr_cache_paths.values())
             self.ocr_cache = {}
             self._ocr_cache_paths = {}
-        for path in paths:
-            try:
-                if path and os.path.exists(path):
-                    os.remove(path)
-            except OSError:
-                pass
+        if not paths:
+            return
+        # Thư mục _ocr_page_cache là của riêng lượt này và mỗi trang là một
+        # file: dời CẢ THƯ MỤC sang rác (một thao tác) rồi để janitor xóa dần
+        # ở nền, thay vì vòng os.remove hàng nghìn file trong tích tắc.
+        cache_dir = os.path.dirname(paths[0])
+        if not slow_delete.rmtree_async(cache_dir):
+            # Dời không được (còn handle mở) → giữ hành vi cũ, chỉ có nhịp.
+            for path in paths:
+                try:
+                    if path and os.path.exists(path):
+                        slow_delete.remove_file(path)
+                except OSError:
+                    pass
 
     def cache_slice(self, source_pages) -> "_OcrCacheSlice":
         return _OcrCacheSlice(self, list(source_pages or []))

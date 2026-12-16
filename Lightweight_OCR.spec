@@ -26,6 +26,23 @@ _APP_NAME = "ScanIndex"
 _COLLECT_NAME = f"{_APP_NAME}-{_APP_VERSION}"
 
 
+def _exe_version_info():
+    """VERSIONINFO nhúng vào ScanIndex.exe (ProductName/FileVersion/...).
+
+    Exe không có resource này không hiện tên sản phẩm, số phiên bản hay đơn vị
+    phát hành trong Properties của file. CompanyName chỉ ghi khi người build
+    đặt SCANINDEX_PUBLISHER (xem scripts/exe_version_info.py).
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        from scripts.exe_version_info import build_version_info
+        return build_version_info(_APP_VERSION)
+    except Exception as exc:
+        print(f"[spec] WARNING: exe version info skipped: {exc!r}")
+        return None
+
+
 datas = []
 binaries = []
 hiddenimports = []
@@ -375,6 +392,7 @@ exe = EXE(
     upx=False,
     console=False,
     icon="assets/icon.ico" if os.path.exists("assets/icon.ico") else None,
+    version=_exe_version_info(),
 )
 
 coll = COLLECT(

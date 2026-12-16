@@ -17,10 +17,11 @@ from __future__ import annotations
 
 import json
 import logging
-import shutil
 import time
 from pathlib import Path
 from typing import Callable, NamedTuple, Optional
+
+from scanindex.infra import slow_delete
 
 from . import constants as C
 from .indexer import HybridIndex
@@ -435,7 +436,7 @@ def rebuild_search_index(store: ArchiveStore,
     _log.info("rebuild start: %s chunks to index (target=%s)", total, target_dir.name)
 
     if build_dir.exists():
-        shutil.rmtree(build_dir, ignore_errors=True)
+        slow_delete.rmtree_reusable(build_dir)
 
     staging = HybridIndex(archive_path, tantivy_dir=build_dir)
     staging.open()
@@ -458,7 +459,7 @@ def rebuild_search_index(store: ArchiveStore,
         for r in rows_iter:
             if cancel_check and cancel_check():
                 staging.close()
-                shutil.rmtree(build_dir, ignore_errors=True)
+                slow_delete.rmtree_reusable(build_dir)
                 _log.info("rebuild cancelled at %d/%d chunks", done, total)
                 return {"cancelled": True, "chunks": done}
             dossier_id = int(r["dossier_id"]) if r["dossier_id"] is not None else None
@@ -512,7 +513,7 @@ def rebuild_search_index(store: ArchiveStore,
         for n, did in enumerate(doc_ids):
             if cancel_check and cancel_check():
                 staging.close()
-                shutil.rmtree(build_dir, ignore_errors=True)
+                slow_delete.rmtree_reusable(build_dir)
                 _log.info("rebuild cancelled during doc records (%d/%d)",
                           n, len(doc_ids))
                 return {"cancelled": True, "chunks": done}
@@ -525,9 +526,10 @@ def rebuild_search_index(store: ArchiveStore,
 
     # Swap only after a fully-built index exists. Replacing an existing
     # generation is safe: it is derived data, and old generations used by
-    # older app releases keep their own folder names.
+    # older app releases keep their own folder names. rmtree_reusable: đường
+    # dẫn phải trống NGAY khi trả về vì _rename_with_retry đổi tên đè vào đó.
     if target_dir.exists():
-        shutil.rmtree(target_dir, ignore_errors=True)
+        slow_delete.rmtree_reusable(target_dir)
     _rename_with_retry(build_dir, target_dir)
 
     store.set_meta("indexer_version", C.INDEXER_VERSION)
