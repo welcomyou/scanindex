@@ -1420,19 +1420,39 @@ class MainWindow(QMainWindow):
                     )
         except Exception:
             pass
+        saved_ok = False
+        save_error = ""
         try:
             with open(settings_path, "w", encoding="utf-8") as f:
                 self.config.write(f)
-            self.log(get_text("msg_settings_saved", settings_path))
+            saved_ok = True
         except Exception as e:
+            save_error = str(e)
             self.log(f"Failed to save settings: {e}", LOG_ERROR)
         self._apply_slow_delete_settings()
 
-        if theme_changed:
-            QMessageBox.information(
+        # Visible feedback for the Save action — the log panel may be hidden,
+        # so the result must surface as a dialog. On theme change the restart
+        # prompt doubles as the save confirmation (no stacked double dialog).
+        if saved_ok:
+            self.log(get_text("msg_settings_saved", settings_path))
+            if theme_changed:
+                QMessageBox.information(
+                    self,
+                    get_text("lbl_theme"),
+                    get_text("msg_theme_restart_required"),
+                )
+            else:
+                QMessageBox.information(
+                    self,
+                    get_text("msg_save_success"),
+                    get_text("msg_settings_saved", settings_path),
+                )
+        else:
+            QMessageBox.warning(
                 self,
-                get_text("lbl_theme"),
-                get_text("msg_theme_restart_required"),
+                get_text("msg_error"),
+                get_text("msg_settings_save_failed", settings_path, save_error),
             )
 
     # ================================================================

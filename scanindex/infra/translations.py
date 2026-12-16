@@ -422,6 +422,10 @@ The software prioritizes local processing when models and dependencies are insta
         "en": "Settings saved to {}",
         "vi": "Đã lưu cài đặt vào {}"
     },
+    "msg_settings_save_failed": {
+        "en": "Could not save settings to {}:\n{}",
+        "vi": "Không lưu được cài đặt vào {}:\n{}"
+    },
     "msg_settings_loaded": {
         "en": "Settings loaded from {}",
         "vi": "Đã tải cài đặt từ {}"

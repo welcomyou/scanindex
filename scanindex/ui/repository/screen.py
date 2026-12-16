@@ -3643,7 +3643,13 @@ class RepositoryScreen(ScreenContent):
         self._active_dossier_view_id = 0
 
         self._build_ui()
-        self._open_store(interactive=True)
+        # Defer the first (interactive) Kho open to the next event-loop pass.
+        # At construction time the startup splash is still visible and has
+        # WindowStaysOnTopHint, so the "vị trí kho không còn hợp lệ" prompt
+        # would pop up BENEATH it — an invisible modal that blocks the whole
+        # app. Deferring runs the prompt after the splash has closed and the
+        # main window is shown, on top of everything.
+        QTimer.singleShot(0, self._open_store_after_startup)
         # Land on dossier list after store opens.
         self._show_dossier_list()
 
@@ -4550,6 +4556,36 @@ class RepositoryScreen(ScreenContent):
 
     # ------ Store/Index lifecycle ------
 
+    def _modal_box(self) -> QMessageBox:
+        """QMessageBox guaranteed to be visible while it blocks the app.
+
+        Parented to this screen (so it centers over the main window) and
+        given WindowStaysOnTopHint: an application-modal prompt that ended
+        up beneath ANY window — the old splash, another app the user
+        focused during startup — would leave the whole UI frozen with an
+        invisible dialog. The flag makes that impossible; the dialog goes
+        away as soon as the user answers it."""
+        box = QMessageBox(self)
+        box.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+        return box
+
+    def _open_store_after_startup(self) -> None:
+        """Deferred first open of the session (scheduled from __init__ via
+        QTimer.singleShot(0)): runs once the event loop starts — i.e. after
+        the startup splash closed and the main window is visible — so any
+        interactive prompt (`_startup_resolve_repository`) shows on top of
+        the UI instead of under the splash. Same sequence as the historic
+        __init__ tail: open the Kho, then land on the dossier list."""
+        # Belt and suspenders: make sure the main window is the active,
+        # front-most window before any blocking prompt is raised — a modal
+        # parented to a background window could still end up buried.
+        top = self.window()
+        if top is not None and top.isVisible():
+            top.raise_()
+            top.activateWindow()
+        self._open_store(interactive=True)
+        self._show_dossier_list()
+
     def _startup_resolve_repository(self) -> None:
         """Interactive guard before the first Kho open of the session.
 
@@ -4566,7 +4602,7 @@ class RepositoryScreen(ScreenContent):
             return
         if _repository_has_db(self._archive_path):
             return
-        box = QMessageBox(self)
+        box = self._modal_box()
         box.setWindowTitle("Không tìm thấy kho lưu trữ")
         box.setIcon(QMessageBox.Icon.Warning)
         box.setText(
@@ -4616,7 +4652,7 @@ class RepositoryScreen(ScreenContent):
     def _confirm_new_store(self, candidate: Path) -> bool:
         """Ask before silently turning a freshly picked folder without any
         repository DB into a new empty Kho (guards against wrong picks)."""
-        box = QMessageBox(self)
+        box = self._modal_box()
         box.setWindowTitle("Kho mới")
         box.setIcon(QMessageBox.Icon.Question)
         box.setText(
@@ -4651,14 +4687,23 @@ class RepositoryScreen(ScreenContent):
                     return
             except OSError:
                 pass
-        choice = QMessageBox.question(
-            self,
-            "Phát hiện kho dữ liệu của bản cũ",
+        # Manual box (not the static question()) so the stays-on-top flag
+        # from `_modal_box` applies — this is a startup prompt that must be
+        # visible while it blocks the app.
+        box = self._modal_box()
+        box.setWindowTitle("Phát hiện kho dữ liệu của bản cũ")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText(
             f"Phát hiện kho lưu trữ có dữ liệu tại:\n{sibling}\n\n"
-            "Dùng lại kho này cho ứng dụng hiện tại?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
+            "Dùng lại kho này cho ứng dụng hiện tại?"
         )
+        box.setStandardButtons(
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        box.raise_()
+        box.activateWindow()
+        choice = box.exec()
         if choice == QMessageBox.StandardButton.Yes:
             self._archive_path = sibling
             try:
@@ -4716,8 +4761,13 @@ class RepositoryScreen(ScreenContent):
             self._finish_index_init()
         except Exception as e:
             self._refresh_status()
-            QMessageBox.critical(self, "Kho lưu trữ",
-                                 f"Không mở được kho:\n{e}")
+            box = self._modal_box()
+            box.setIcon(QMessageBox.Icon.Critical)
+            box.setWindowTitle("Kho lưu trữ")
+            box.setText(f"Không mở được kho:\n{e}")
+            box.raise_()
+            box.activateWindow()
+            box.exec()
 
     def _finish_index_init(self):
         """Open the derived index and finish Kho initialization. Called both
@@ -4747,8 +4797,13 @@ class RepositoryScreen(ScreenContent):
             self._populate_dossier_filter_combos()
         except Exception as e:
             self._refresh_status()
-            QMessageBox.critical(self, "Kho lưu trữ",
-                                 f"Không mở được kho:\n{e}")
+            box = self._modal_box()
+            box.setIcon(QMessageBox.Icon.Critical)
+            box.setWindowTitle("Kho lưu trữ")
+            box.setText(f"Không mở được kho:\n{e}")
+            box.raise_()
+            box.activateWindow()
+            box.exec()
 
     def _rebuild_index_interactive(self, reason: str):
         """Rebuild the Tantivy index with a cancellable progress dialog.
