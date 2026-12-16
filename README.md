@@ -1,36 +1,34 @@
 # ScanIndex
 
-Desktop OCR + KIE + searchable archive cho văn bản hành chính tiếng Việt
-(Windows, PySide6, CPU-only).
+ScanIndex là ứng dụng Windows để số hóa, lưu trữ và tra cứu văn bản hành chính
+tiếng Việt. Ứng dụng chạy trên CPU, không cần GPU.
 
-Pipeline chính:
+## Quy trình xử lý
 
 ```
-PDF (scan/digital)
-   → preprocess (rotate / deskew / orientation)
-   → OCR  (Chrome ScreenAI, offline DLL, Authenticode-verified)
-   → text correction  (CTranslate2, distilled-protonx)
-   → layout + tables  (DocLayout-YOLO + GMFT/Docling TableFormer)
-   → KIE  (LayoutLMv3 fine-tune trên văn bản hành chính VN)
-   → PDF/A + ký số  (pyHanko, Windows Cert Store, TSA)
-   → searchable PDF + DOCX export
-   → indexed search archive  (Tantivy + SQLite, full-text + filters)
+PDF quét hoặc PDF điện tử
+   → Xoay trang, chỉnh nghiêng và xác định hướng chữ
+   → Nhận dạng văn bản ngoại tuyến (OCR, Chrome ScreenAI)
+   → Sửa lỗi nhận dạng (CTranslate2, distilled-protonx)
+   → Phân tích bố cục và bảng biểu (DocLayout-YOLO, GMFT, Docling TableFormer)
+   → Trích xuất thông tin (KIE, LayoutLMv3)
+   → Tạo PDF/A và ký số (pyHanko, kho chứng thư Windows, TSA)
+   → Xuất PDF có thể tìm kiếm và DOCX
+   → Lập chỉ mục để tìm kiếm toàn văn và lọc kết quả (Tantivy, SQLite)
 ```
 
-Các màn hình UI chính:
+## Chức năng chính
 
-- **Chuyển scan PDF → Word** — drag-drop OCR đơn lẻ, xuất searchable PDF + DOCX
-- **Số hóa lưu trữ** — pipeline 3 bước: split PDF dài → KIE/metadata → ký số + đóng gói HSLTCQ
-- **Kho lưu trữ** — search metadata + full-text trên kho nội bộ
-- **Đo độ chính xác OCR** — so PDF OCR vs ground truth (CER/WER)
-- **Rà soát file mật** — quét folder, OCR trang đầu, nhận dạng dấu MẬT/TỐI MẬT/TUYỆT MẬT
-- **Công cụ hỗ trợ** — utilities khác
+- **Chuyển PDF sang Word** — Kéo thả bản quét để xuất DOCX hoặc PDF có thể tìm kiếm.
+- **Số hóa lưu trữ** — Dùng LightGBM để xác định trang đầu và tách từng văn bản, sau đó trích xuất thông tin, ký số và đóng gói hồ sơ.
+- **Kho lưu trữ** — Tìm theo nội dung hoặc thông tin văn bản.
+- **Đo độ chính xác OCR** — So sánh với bản chuẩn để tính tỷ lệ lỗi ký tự (CER) và tỷ lệ lỗi từ (WER).
+- **Rà soát tài liệu mật** — Nhận dạng dấu MẬT, TỐI MẬT và TUYỆT MẬT trên trang đầu. Các trường hợp cần kiểm tra thêm được xếp vào nhóm **Nghi mật**.
+- **Công cụ hỗ trợ** — Các tiện ích bổ sung.
 
-## Lưu ý bản quyền: Google ScreenAI
+## Bản quyền Chrome ScreenAI
 
-**Bản portable trên GitHub Releases đã bao gồm thư viện Chrome ScreenAI**
-(`chrome_screen_ai.dll`) để nhận dạng văn bản ngoại tuyến. Người dùng bản này
-không cần tải riêng ScreenAI khi chạy lần đầu.
+**Bản chạy trực tiếp trên [GitHub Releases](https://github.com/welcomyou/scanindex/releases/latest) đã kèm Chrome ScreenAI** (`chrome_screen_ai.dll`) để nhận dạng văn bản ngoại tuyến.
 
 Chrome ScreenAI là thành phần của bên thứ ba, nằm ngoài phạm vi giấy phép
 của ScanIndex. Việc đóng gói kèm thư viện không cấp thêm quyền sử dụng,
@@ -40,164 +38,133 @@ Dự án phục vụ **số hóa tài liệu nội bộ, không thương mại**
 phối lại bản có chứa ScreenAI hoặc sử dụng cho mục đích thương mại, cần
 xác nhận có đủ quyền theo các điều khoản áp dụng của Google.
 
-Người vận hành cần tự bảo đảm việc sử dụng phù hợp với
-[Google Terms of Service](https://policies.google.com/terms) và
-[Google Chrome and ChromeOS Additional Terms of Service](https://www.google.com/chrome/terms/).
+Xem [Điều khoản dịch vụ của Google](https://policies.google.com/terms) và
+[Điều khoản bổ sung của Chrome và ChromeOS](https://www.google.com/chrome/terms/).
 
-## Cài đặt từ source
+## Cài đặt từ mã nguồn
+
+Khuyến nghị dùng Python 3.12 trên Windows.
 
 ```powershell
 git clone https://github.com/welcomyou/scanindex.git
 cd scanindex
-python -m venv .venv_build
-.venv_build\Scripts\activate
+py -3.12 -m venv .venv_build
+.\.venv_build\Scripts\Activate.ps1
 pip install -r requirements.txt
 ```
 
-### Tải model (~2.1 GB) — có verify SHA256
+### Tải mô hình (khoảng 2,1 GB)
 
 ```powershell
 python scripts\download_offline_models.py
 ```
 
-Script kéo từng repo HF về `models/`, sau đó **verify SHA256 từng file** theo bảng
-cứng trong [scripts/download_offline_models.py](scripts/download_offline_models.py).
-Mỗi repo HF cũng pin `revision=<commit_sha>`. Hash mismatch → script raise
-`ModelIntegrityError` và dừng.
+[Chương trình tải mô hình](scripts/download_offline_models.py) tải các phiên bản đã chỉ định từ Hugging Face vào `models/`. Nếu mã SHA-256 của tệp không khớp, chương trình dừng và báo lỗi `ModelIntegrityError`.
 
-ScreenAI tải từ Google CDN qua [scanindex/core/ocr/screen_ai_downloader.py](scanindex/core/ocr/screen_ai_downloader.py). Downloader kiểm tra host Google + URL HTTPS, SHA256 64 ký tự do Google updater XML công bố hoặc fallback Google CDN được pin cứng, và chữ ký Authenticode của DLL Google.
-Đây cũng chỉ là kiểm tra provenance/tamper-resistance; quyền sử dụng ScreenAI vẫn
-phụ thuộc điều khoản Google/Chrome.
+Khi chạy từ mã nguồn, nếu thiếu ScreenAI, ứng dụng có thể [tải thư viện từ Google](scanindex/core/ocr/screen_ai_downloader.py) và kiểm tra mã SHA-256 cùng chữ ký Authenticode.
 
-Kiểm tra manifest URL/hash mà không tải file:
+Kiểm tra cấu hình đường dẫn và mã SHA-256 mà không tải tệp.
 
 ```powershell
 python scripts\download_offline_models.py --validate-config
 ```
 
-Sau khi retrain + re-upload model nào đó, regen lại hash anchor:
+Cập nhật mã SHA-256 sau khi huấn luyện và tải lại mô hình lên Hugging Face.
 
 ```powershell
 python scripts\refresh_model_hashes.py --apply
 ```
 
-### Chạy
+### Chạy ứng dụng
 
 ```powershell
 python ocr_app.py
 ```
 
-## Build portable EXE
+## Đóng gói bản chạy trực tiếp
 
 ```powershell
-build_portable.bat
+.\build_portable.bat
 ```
 
-### Portable updates (version-per-file)
+Khi phát hành trên GitHub, chỉ nén thư mục `dist/ScanIndex-<version>/` vừa tạo thành tệp `.7z`. Gói phát hành chỉ kèm cấu hình mẫu (`.example`).
 
-> Từ 1.1.4, ScanIndex dùng **version-per-file** để chống mất dữ liệu khi update
-> bằng copy-đè folder. Mỗi release ghi config/DB vào tên file mang version
-> (`settings-1.1.4.ini`, `repository/repository-1.1.4.db`), khác tên với bản cũ
-> → copy đè folder không bao giờ ghi đè data thật. Xem chi tiết trong
-> [BUILD_AND_VERSIONING.md](BUILD_AND_VERSIONING.md).
+Phiên bản được xác định từ nhãn Git theo quy ước SemVer. Xem [cấu hình đóng gói](Lightweight_OCR.spec), [cách xác định phiên bản](scanindex/infra/version.py) và [hướng dẫn phát hành](BUILD_AND_VERSIONING.md).
 
-**Cách nâng cấp (cho người dùng cuối):**
+## Cập nhật phiên bản
 
-1. Tải bản mới (`.7z`), giải nén.
-2. Đóng app cũ nếu đang mở.
-3. Copy **toàn bộ nội dung** folder bản mới đè vào folder bản cũ (Windows
-   Explorer merge folder, không xóa file cũ).
-4. Mở app — dữ liệu cũ (settings, kho lưu trữ, file PDF) được tự động chuyển
-   sang tên file mới. Không cần làm gì thêm.
+Đóng ứng dụng và sao lưu dữ liệu. Giải nén bản mới rồi chép đè vào thư mục cũ, giữ lại các tệp dữ liệu hiện có.
 
-**An toàn ngay cả khi lỡ mở bản mới trước rồi mới copy đè:** app phát hiện cả
-file mới (rỗng/default) và file cũ (có data), tự lấy data cũ. Khởi động lần đầu
-trên thư mục sạch không tạo file nào, nên copy đi đâu cũng vô hại.
+Nếu dùng thư mục mới, chép các mục sau từ bản cũ trước khi mở ứng dụng lần đầu (nếu có).
 
-The dist payload contains config samples only (`.example` files). For GitHub
-Releases, upload a 7z made from the generated `dist/ScanIndex-<version>/`
-folder only, not from the source tree or an old dist.
+- `repository/` — Toàn bộ kho mặc định. Nếu dùng kho bên ngoài, giữ nguyên kho và kiểm tra đường dẫn.
+- `scan_progress/` — Lịch sử và tiến độ rà soát. Giữ nguyên đường dẫn thư mục đã quét.
+- `settings*.ini` — Cấu hình ứng dụng.
+- `config/sign_settings*.json`, `config/sign_templates*.json`, `config/sign_stamp_images/` — Cấu hình ký số, mẫu chữ ký và ảnh dấu.
+- `ignored_words*.txt` — Danh sách từ bỏ qua.
+- `logs/` — Nhật ký (tùy chọn).
 
-Output ở `dist/ScanIndex-<version>/` (auto-derived từ `git describe`). Spec: [Lightweight_OCR.spec](Lightweight_OCR.spec).
-
-Auto-versioning đi theo git tag SemVer (xem [scanindex/infra/version.py](scanindex/infra/version.py)):
-
-```powershell
-git tag v1.1.0          # → bundle dist\ScanIndex-1.1.0\
-# 3 commits sau v1.1.0  → dist\ScanIndex-1.1.0\ + VERSION="1.1.0+3.<hash>"
-```
+Nếu đã đặt `SCANINDEX_BASE_DIR`, lấy dữ liệu từ thư mục đó. Giữ lại cả kết quả đã xuất và hồ sơ đang xử lý trong thư mục cũ.
 
 ## Cấu trúc
 
 | Thư mục | Vai trò |
 |---|---|
-| [scanindex/app/](scanindex/app/) | App-level glue / entry helpers |
-| [scanindex/core/](scanindex/core/) | OCR, correction, KIE, tables, repository (search) |
-| [scanindex/ui/](scanindex/ui/) | PySide6 — main window, screens, tabs, widgets |
-| [scanindex/infra/](scanindex/infra/) | Đường dẫn portable, Chrome profile, i18n |
-| [scanindex/tools/](scanindex/tools/) | CLI tools |
-| [config/](config/) | Default `settings.ini`, sign templates |
-| [assets/](assets/) | Icon, mẫu MetaDuLieu.xlsx |
-| [scripts/](scripts/) | Download/upload models, refresh SHA256 anchor, benchmark, tooling |
-| [train-convert/](train-convert/) | Decision records + scripts để retrain / re-export model (artifacts và data train không kèm) |
+| [scanindex/app/](scanindex/app/) | Khởi động ứng dụng |
+| [scanindex/core/](scanindex/core/) | Nhận dạng, sửa lỗi, trích xuất thông tin, xử lý bảng và tra cứu |
+| [scanindex/ui/](scanindex/ui/) | Giao diện PySide6 |
+| [scanindex/infra/](scanindex/infra/) | Đường dẫn, hồ sơ Chrome và hỗ trợ đa ngôn ngữ |
+| [scanindex/tools/](scanindex/tools/) | Công cụ dòng lệnh |
+| [config/](config/) | Cấu hình ký số và mẫu chữ ký |
+| [assets/](assets/) | Biểu tượng và tệp mẫu `MetaDuLieu.xlsx` |
+| [scripts/](scripts/) | Tải mô hình, cập nhật mã SHA-256 và đo hiệu năng |
+| [train-convert/](train-convert/) | Tài liệu kỹ thuật và mã huấn luyện, chuyển đổi mô hình |
+| [tests/](tests/) | Kiểm thử tự động |
 
-Tests đang gitignored — pytest chạy local từ working tree của developer, không ship lên repo public (test fixtures có thể chứa OCR văn bản hành chính thật).
+## Mô hình
 
-## Models
+Xem [bộ sưu tập mô hình trên Hugging Face](https://huggingface.co/collections/welcomyou/scanindex).
 
-Tổng hợp ở Collection [welcomyou/scanindex](https://huggingface.co/collections/welcomyou/scanindex). Pin SHA256 trong [scripts/download_offline_models.py](scripts/download_offline_models.py) cho các repo đang dùng:
-
-| Repo | Vai trò | Trạng thái |
+| Kho mô hình | Chức năng | Trạng thái |
 |---|---|---|
-| [welcomyou/layoutlmv3-vn-admin-kie](https://huggingface.co/welcomyou/layoutlmv3-vn-admin-kie) | KIE LayoutLMv3 fine-tune | active |
-| [welcomyou/distilled-protonx-vn-correction-ct2](https://huggingface.co/welcomyou/distilled-protonx-vn-correction-ct2) | Correction CTranslate2 | active |
-| [welcomyou/lightgbm-vn-page-splitter](https://huggingface.co/welcomyou/lightgbm-vn-page-splitter) | Tách văn bản trong batch + chọn trang ký | active |
-| [welcomyou/doclayout-yolo-onnx-dynamic](https://huggingface.co/welcomyou/doclayout-yolo-onnx-dynamic) | Layout YOLO (dynamic ONNX, DocStructBench + DocLayNet) | active |
-| [welcomyou/gmft-tatr-onnx](https://huggingface.co/welcomyou/gmft-tatr-onnx) | Bảng — TATR detection + structure | active |
-| [welcomyou/docling-tableformer-v1-onnx-stepcache](https://huggingface.co/welcomyou/docling-tableformer-v1-onnx-stepcache) | Bảng — Docling TableFormer (stepcache) | active |
-| [welcomyou/scanindex-models](https://huggingface.co/welcomyou/scanindex-models) | Bundle nhỏ: PaddleOCR orientation classifier | active |
-| [welcomyou/e5-small-vn-archive-mix50](https://huggingface.co/welcomyou/e5-small-vn-archive-mix50) | Multilingual E5 embedder (semantic search) | **dormant** — code search đã chuyển sang Tantivy + SQLite, model giữ trên HF cho lần revive |
-| `BAAI/bge-reranker-v2-m3` (upstream) | Cross-encoder rerank cho semantic search | **dormant** — không wire trong UI hiện tại |
+| [welcomyou/layoutlmv3-vn-admin-kie](https://huggingface.co/welcomyou/layoutlmv3-vn-admin-kie) | Trích xuất thông tin văn bản hành chính | Đang dùng |
+| [welcomyou/distilled-protonx-vn-correction-ct2](https://huggingface.co/welcomyou/distilled-protonx-vn-correction-ct2) | Sửa lỗi nhận dạng | Đang dùng |
+| [welcomyou/lightgbm-vn-page-splitter](https://huggingface.co/welcomyou/lightgbm-vn-page-splitter) | Xác định trang đầu văn bản và trang ký | Đang dùng |
+| [welcomyou/doclayout-yolo-onnx-dynamic](https://huggingface.co/welcomyou/doclayout-yolo-onnx-dynamic) | Phân tích bố cục trang | Đang dùng |
+| [welcomyou/gmft-tatr-onnx](https://huggingface.co/welcomyou/gmft-tatr-onnx) | Phát hiện bảng và nhận dạng cấu trúc bảng | Đang dùng |
+| [welcomyou/docling-tableformer-v1-onnx-stepcache](https://huggingface.co/welcomyou/docling-tableformer-v1-onnx-stepcache) | Phân tích cấu trúc bảng | Đang dùng |
+| [welcomyou/scanindex-models](https://huggingface.co/welcomyou/scanindex-models) | Xác định hướng chữ bằng PaddleOCR | Đang dùng |
+| [welcomyou/e5-small-vn-archive-mix50](https://huggingface.co/welcomyou/e5-small-vn-archive-mix50) | Tìm kiếm theo ngữ nghĩa | Tạm ngưng |
+| `BAAI/bge-reranker-v2-m3` (mô hình gốc) | Xếp hạng lại kết quả tìm kiếm | Tạm ngưng |
 
-Mọi model semantic vẫn còn trên HF + train-convert scripts ([train-convert/archive-embedder/](train-convert/archive-embedder/)) để dễ bật lại sau. Bộ "dormant" không nằm trong `MODELS_CONFIG` nên `download_offline_models.py` không tự kéo.
+ScanIndex hiện dùng Tantivy và SQLite để tìm kiếm. Các mô hình tạm ngưng không được tải tự động. Xem [mã huấn luyện mô hình tìm kiếm](train-convert/archive-embedder/).
 
-Chrome ScreenAI OCR DLL nằm ngoài HF — auto download từ Google CDN bởi [scanindex/core/ocr/screen_ai_downloader.py](scanindex/core/ocr/screen_ai_downloader.py), kèm SHA256 từ Google updater XML hoặc fallback CDN pin cứng và Authenticode verify để chắc DLL ký bởi Google LLC.
-
-Upload model sau khi retrain:
+### Tải mô hình lên Hugging Face sau khi huấn luyện
 
 ```powershell
 huggingface-cli login
 python scripts\upload_models_to_hf.py            # tất cả
-python scripts\upload_models_to_hf.py --only welcomyou/layoutlmv3-vn-admin-kie   # 1 repo
+python scripts\upload_models_to_hf.py --only welcomyou/layoutlmv3-vn-admin-kie   # một kho
 python scripts\upload_models_to_hf.py --dry-run  # xem trước
 ```
 
-## Settings
+## Cấu hình
 
-`settings.ini` is created automatically from `settings.ini.example` on first
-launch if it does not exist. Existing runtime config is never overwritten by
-an update.
+Cấu hình người dùng nằm trong `settings-<version>.ini` (ví dụ
+`settings-1.1.29.ini`) tại thư mục dữ liệu. Khi nâng cấp, ứng dụng có thể
+kế thừa cấu hình từ phiên bản trước, kể cả tệp cũ `settings.ini`.
+Tệp `settings.ini.example` ở thư mục gốc là mẫu cấu hình.
 
-Edit `settings.ini` để chỉnh runtime config (ngôn ngữ, correction model, số
-worker, v.v.). `settings.ini` được gitignored.
-
-## Phụ thuộc chính
+## Thư viện chính
 
 PySide6 · PyMuPDF · pikepdf · CTranslate2 · Transformers · ONNX Runtime ·
 DocLayout-YOLO · GMFT · OpenCV · LightGBM · tantivy · pyHanko · pywin32
 
-## License
+## Giấy phép
 
-Code: TBD; hiện chưa công bố open-source/commercial license cho việc dùng lại bên
-ngoài. Mặc định repo và bản portable/release được dùng cho **nội bộ, không thương
-mại**.
+Mã nguồn ScanIndex hiện chưa được cấp giấy phép nguồn mở hoặc giấy phép thương mại.
+Dự án được phát triển phục vụ nhu cầu sử dụng **nội bộ, không thương mại**.
 
-Model weights của ScanIndex: xem từng subdir/repo tương ứng trong
-[welcomyou/scanindex-models](https://huggingface.co/welcomyou/scanindex-models#licenses)
-và các repo Hugging Face được liệt kê ở trên; một số model upstream/base có thể
-có giới hạn non-commercial riêng.
+Xem giấy phép từng mô hình tại [welcomyou/scanindex-models](https://huggingface.co/welcomyou/scanindex-models#licenses) và các kho mô hình nêu trên. Một số mô hình gốc có thể hạn chế việc sử dụng thương mại.
 
-Google/Chrome ScreenAI: không nằm trong license của ScanIndex. Mọi quyền, nhãn
-hiệu, binary/runtime/model và điều khoản sử dụng thuộc Google LLC hoặc chủ sở
-hữu tương ứng. README này không cấp quyền phân phối, thương mại hóa,
-sublicensing, hoặc sử dụng ngoài phạm vi nội bộ/không thương mại.
+[Chrome ScreenAI](#bản-quyền-chrome-screenai) thuộc Google LLC hoặc chủ sở hữu tương ứng. Tài liệu này không cấp quyền phân phối, cấp phép lại, thương mại hóa hoặc sử dụng ScreenAI ngoài phạm vi nội bộ, phi thương mại.
