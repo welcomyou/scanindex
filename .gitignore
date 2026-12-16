@@ -184,6 +184,15 @@ train-convert/**/artifacts/
 *.joblib
 
 # --- Local user data (private, machine-specific) ---
+# Generated exports may contain contact lists, screenshots and OCR data.
+/outputs/
+*.p12
+*.pfx
+*.key
+*.pem
+.env
+.env.*
+!.env.example
 # Signature stamp images chosen by the operator (private seals/dấu đỏ).
 # ALL extensions — a real seal+signature PNG slipped through the *.jpg/*.jpeg
 # rule once and landed on the public repo. Never track anything in here.
@@ -208,6 +217,9 @@ $TEMP/
 # Internal AI-workflow planning and review docs - keep local only.
 /PLAN_*.md
 /REVIEW_*.md
+/ASSESSMENT_*.md
+/FIX_*.md
+/IMPLEMENTATION_*.md
 
 # Local AI/dev tooling artifacts and machine-specific viewer config.
 .claude/
