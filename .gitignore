@@ -135,6 +135,12 @@ tests/*
 !tests/test_repository_missing_path_guard.py
 !tests/test_repository_open_guard_interactive.py
 !tests/test_settings_tab_secret_workers.py
+# Pacing config (rate_limit/slow_delete + settings roundtrip): synthetic
+# trees in tmp_path only, no fixture scans — run in CI to keep the token
+# bucket, the two resume pacing hooks and the [RateLimit] schema covered.
+!tests/test_rate_limit.py
+!tests/test_slow_delete.py
+!tests/test_slow_delete_flows.py
 !tests/test_secrecy_detection.py
 /scan_progress/
 !tests/test_portable_config_bootstrap.py

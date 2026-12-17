@@ -14,8 +14,10 @@ from scanindex.ui.theme import (
 from scanindex.ui.widgets.section_card import SectionCard
 from scanindex.ui.widgets.fuzzy_combobox import FuzzyComboBox
 from scanindex.infra import translations
-# Alias: `set_values` có tham số cùng tên `slow_delete` (khớp key của get_values).
+# Alias: `set_values` có tham số cùng tên `slow_delete` / `rate_limit`
+# (khớp key của get_values) — import module với tên gạch dưới để không bị che.
 from scanindex.infra import slow_delete as _slow_delete
+from scanindex.infra import rate_limit as _rate_limit
 
 
 class SettingsTab(QWidget):
@@ -51,7 +53,7 @@ class SettingsTab(QWidget):
         self._build_ocr_section()
         self._build_correction_section()
         self._build_logging_section()
-        self._build_slow_delete_section()
+        self._build_rate_limit_section()
         self._build_archive_data_section()
         self._layout.addStretch()
 
@@ -82,6 +84,16 @@ class SettingsTab(QWidget):
     def _row_label(self, text):
         lbl = QLabel(text)
         lbl.setStyleSheet(f"color: {COLOR_TEXT}; font-size: 12px; background: transparent; border: none;")
+        return lbl
+
+    def _rate_limit_label(self, text):
+        """Nhãn của card Giới hạn tốc độ: mờ đi cùng ô nhập khi chưa bật."""
+        lbl = self._row_label(text)
+        lbl.setStyleSheet(
+            f"QLabel {{ color: {COLOR_TEXT}; font-size: 12px; "
+            f"background: transparent; border: none; }} "
+            f"QLabel:disabled {{ color: {COLOR_TEXT_MUTED}; }}"
+        )
         return lbl
 
     def _build_general_section(self):
@@ -210,35 +222,96 @@ class SettingsTab(QWidget):
 
         self._layout.addWidget(card)
 
-    def _build_slow_delete_section(self):
-        card = SectionCard(translations.get_text("sec_slow_delete"))
+    def _build_rate_limit_section(self):
+        card = SectionCard(translations.get_text("sec_rate_limit"))
 
-        # Giới hạn tốc độ xóa file: xóa nhiều file dồn dập (dọn cache sau crash,
-        # xóa hàng loạt file mật) dễ khiến app bị block. Mặc định bật.
-        self.chk_slow_delete = QCheckBox(translations.get_text("chk_slow_delete"))
-        self.chk_slow_delete.setChecked(True)
-        self.chk_slow_delete.setToolTip(
-            translations.get_text("tooltip_slow_delete")
-        )
-        card.content_layout().addWidget(self.chk_slow_delete)
+        # Một công tắc cho cả ba nhịp: kiểm tra file khi quét tiếp (đối chiếu
+        # + nâng cấp lịch sử) và xóa file. Các bước này chạm vào nhiều file
+        # trong thời gian ngắn; chạy hết tốc lực dễ khiến app bị block đột
+        # ngột trên một số máy. Mặc định TẮT cho mọi người — mọi thao tác
+        # (kể cả xóa file, vốn từng mặc định hãm 20/giây) chạy full tốc.
+        self.chk_rate_limit = QCheckBox(translations.get_text("chk_rate_limit"))
+        self.chk_rate_limit.setChecked(False)
+        self.chk_rate_limit.setToolTip(translations.get_text("tooltip_rate_limit"))
+        card.content_layout().addWidget(self.chk_rate_limit)
 
         form = QFormLayout()
         form.setSpacing(SP[1])
         form.setContentsMargins(0, 0, 0, 0)
 
+        self.entry_scan_stat_rate = QLineEdit(
+            str(_rate_limit.DEFAULT_SCAN_STAT_RATE)
+        )
+        self.entry_scan_stat_rate.setFixedWidth(100)
+        self.entry_scan_stat_rate.setToolTip(
+            translations.get_text("tooltip_scan_stat_rate")
+        )
+        self.lbl_scan_stat_rate = self._rate_limit_label(
+            translations.get_text("lbl_scan_stat_rate")
+        )
+        form.addRow(self.lbl_scan_stat_rate, self.entry_scan_stat_rate)
+
+        self.entry_history_bump_rate = QLineEdit(
+            str(_rate_limit.DEFAULT_HISTORY_BUMP_RATE)
+        )
+        self.entry_history_bump_rate.setFixedWidth(100)
+        self.entry_history_bump_rate.setToolTip(
+            translations.get_text("tooltip_history_bump_rate")
+        )
+        self.lbl_history_bump_rate = self._rate_limit_label(
+            translations.get_text("lbl_history_bump_rate")
+        )
+        form.addRow(self.lbl_history_bump_rate, self.entry_history_bump_rate)
+
+        # Xóa file: cấu hình sẵn có (mặc định 20 file/giây).
         self.entry_slow_delete_rate = QLineEdit(str(_slow_delete.DEFAULT_RATE))
         self.entry_slow_delete_rate.setFixedWidth(100)
         self.entry_slow_delete_rate.setToolTip(
             translations.get_text("tooltip_slow_delete_rate")
         )
-        self.chk_slow_delete.toggled.connect(self.entry_slow_delete_rate.setEnabled)
-        self.lbl_slow_delete_rate = self._row_label(
+        self.lbl_slow_delete_rate = self._rate_limit_label(
             translations.get_text("lbl_slow_delete_rate")
         )
         form.addRow(self.lbl_slow_delete_rate, self.entry_slow_delete_rate)
 
+        self.chk_rate_limit.toggled.connect(self._toggle_rate_limit_fields)
+        self._toggle_rate_limit_fields(self.chk_rate_limit.isChecked())
         card.content_layout().addLayout(form)
+
+        # Khôi phục toàn bộ giá trị trong card về mặc định.
+        row = QHBoxLayout()
+        row.addStretch(1)
+        self.btn_reset_rate_limit = QPushButton(
+            translations.get_text("btn_reset_rate_limit")
+        )
+        self.btn_reset_rate_limit.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_reset_rate_limit.clicked.connect(self._reset_rate_limit_defaults)
+        row.addWidget(self.btn_reset_rate_limit)
+        card.content_layout().addLayout(row)
+
         self._layout.addWidget(card)
+
+    def _toggle_rate_limit_fields(self, checked: bool):
+        # Nhãn phải disable CÙNG ô nhập: QFormLayout không tự làm, và rule
+        # QLabel:disabled trong _rate_limit_label chỉ chạy khi widget bị
+        # disable thật.
+        for widget in (
+            self.entry_scan_stat_rate,
+            self.entry_history_bump_rate,
+            self.entry_slow_delete_rate,
+            self.lbl_scan_stat_rate,
+            self.lbl_history_bump_rate,
+            self.lbl_slow_delete_rate,
+        ):
+            widget.setEnabled(checked)
+
+    def _reset_rate_limit_defaults(self):
+        self.chk_rate_limit.setChecked(False)
+        self.entry_scan_stat_rate.setText(str(_rate_limit.DEFAULT_SCAN_STAT_RATE))
+        self.entry_history_bump_rate.setText(
+            str(_rate_limit.DEFAULT_HISTORY_BUMP_RATE)
+        )
+        self.entry_slow_delete_rate.setText(str(_slow_delete.DEFAULT_RATE))
 
     def _build_archive_data_section(self):
         card = SectionCard("Dữ liệu Kho lưu trữ")
@@ -604,16 +677,25 @@ class SettingsTab(QWidget):
                    zip_include_canonical: bool = True,
                    skip_duplicate_docs: bool = True,
                    secret_file_workers: str = "2",
-                   slow_delete: bool = True,
-                   slow_delete_rate: str = str(_slow_delete.DEFAULT_RATE)):
+                   rate_limit: bool = False,
+                   scan_stat_rate: str = str(_rate_limit.DEFAULT_SCAN_STAT_RATE),
+                   history_bump_rate: str = str(_rate_limit.DEFAULT_HISTORY_BUMP_RATE),
+                   delete_rate: str = str(_slow_delete.DEFAULT_RATE)):
         self._wait_page_value = wait_page
         self._compare_value = compare_int
         self.entry_concurrency.setText(concurrency)
         self.entry_secret_file_workers.setText(secret_file_workers)
-        self.chk_slow_delete.setChecked(bool(slow_delete))
-        self.entry_slow_delete_rate.setText(
-            str(_slow_delete.clamp_rate(slow_delete_rate))
+        self.chk_rate_limit.setChecked(bool(rate_limit))
+        self.entry_scan_stat_rate.setText(
+            str(_rate_limit.clamp_rate(scan_stat_rate, _rate_limit.DEFAULT_SCAN_STAT_RATE))
         )
+        self.entry_history_bump_rate.setText(
+            str(_rate_limit.clamp_rate(history_bump_rate, _rate_limit.DEFAULT_HISTORY_BUMP_RATE))
+        )
+        self.entry_slow_delete_rate.setText(
+            str(_slow_delete.clamp_rate(delete_rate))
+        )
+        self._toggle_rate_limit_fields(bool(rate_limit))
         self.combo_model.blockSignals(True)
         if model and self.combo_model.findText(model) < 0:
             self.combo_model.addItem(model)
@@ -654,8 +736,10 @@ class SettingsTab(QWidget):
             "compare_int": self._compare_value,
             "concurrency": self.entry_concurrency.text(),
             "secret_file_workers": self.entry_secret_file_workers.text(),
-            "slow_delete": self.chk_slow_delete.isChecked(),
-            "slow_delete_rate": self.entry_slow_delete_rate.text(),
+            "rate_limit": self.chk_rate_limit.isChecked(),
+            "scan_stat_rate": self.entry_scan_stat_rate.text(),
+            "history_bump_rate": self.entry_history_bump_rate.text(),
+            "delete_rate": self.entry_slow_delete_rate.text(),
             "export_workers": "1",
             "model": self.combo_model.currentText(),
             "correct": self.chk_correct_enabled.isChecked(),
@@ -703,11 +787,27 @@ class SettingsTab(QWidget):
         self.entry_secret_file_workers.setToolTip(
             translations.get_text("tooltip_secret_file_workers")
         )
-        if hasattr(self, "chk_slow_delete"):
-            self.chk_slow_delete.setText(translations.get_text("chk_slow_delete"))
-            self.chk_slow_delete.setToolTip(
-                translations.get_text("tooltip_slow_delete")
+        if hasattr(self, "chk_rate_limit"):
+            self.chk_rate_limit.setText(translations.get_text("chk_rate_limit"))
+            self.chk_rate_limit.setToolTip(
+                translations.get_text("tooltip_rate_limit")
             )
+            self.lbl_scan_stat_rate.setText(
+                translations.get_text("lbl_scan_stat_rate")
+            )
+            self.entry_scan_stat_rate.setToolTip(
+                translations.get_text("tooltip_scan_stat_rate")
+            )
+            self.lbl_history_bump_rate.setText(
+                translations.get_text("lbl_history_bump_rate")
+            )
+            self.entry_history_bump_rate.setToolTip(
+                translations.get_text("tooltip_history_bump_rate")
+            )
+            self.btn_reset_rate_limit.setText(
+                translations.get_text("btn_reset_rate_limit")
+            )
+        if hasattr(self, "lbl_slow_delete_rate"):
             self.lbl_slow_delete_rate.setText(
                 translations.get_text("lbl_slow_delete_rate")
             )

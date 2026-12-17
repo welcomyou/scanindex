@@ -182,25 +182,6 @@ The software prioritizes local processing when models and dependencies are insta
               "hồ sơ có chủ đích chứa cả bản gốc lẫn bản sao y — và tổng "
               "kết sau nhập sẽ báo đã lưu bao nhiêu bản trùng.",
     },
-    "sec_slow_delete": {
-        "en": "File deletion",
-        "vi": "Xóa file"
-    },
-    "chk_slow_delete": {
-        "en": "Limit file deletion speed (avoids getting blocked)",
-        "vi": "Giới hạn tốc độ xóa file (tránh bị block)"
-    },
-    "tooltip_slow_delete": {
-        "en": "When enabled (default), the app caps how many files it deletes "
-              "per second and clears its own cache/temp in the background at "
-              "that pace. Deleting many files in one quick burst can get the "
-              "app blocked, so this keeps it from happening. Turn off only if "
-              "you need deletes to finish instantly.",
-        "vi": "Khi bật (mặc định), phần mềm giới hạn số file xóa mỗi giây và "
-              "dọn cache/thư mục tạm ở nền theo nhịp đó. Xóa nhiều file dồn "
-              "dập trong thời gian ngắn dễ khiến phần mềm bị block, nên giới "
-              "hạn tốc độ để tránh điều đó. Chỉ tắt nếu cần xóa xong tức thì.",
-    },
     "lbl_slow_delete_rate": {
         "en": "Max files deleted per second:",
         "vi": "Số file xóa tối đa mỗi giây:"
@@ -210,6 +191,54 @@ The software prioritizes local processing when models and dependencies are insta
               "this value; if deletes feel too slow, raise it.",
         "vi": "Từ 1 đến 1000. Nếu vẫn bị block khi xóa thì giảm xuống; "
               "nếu xóa chậm quá thì tăng lên.",
+    },
+    "sec_rate_limit": {
+        "en": "File processing speed limits",
+        "vi": "Giới hạn tốc độ xử lý file"
+    },
+    "chk_rate_limit": {
+        "en": "Limit file operation speed",
+        "vi": "Giới hạn tốc độ thao tác file"
+    },
+    "tooltip_rate_limit": {
+        "en": "When enabled, file-heavy operations run at the per-second "
+              "paces set below instead of at full speed: re-checking "
+              "previously scanned files and upgrading scan history when "
+              "continuing a scan, and file deletion (cache/temp cleanup). "
+              "Useful on machines where full-speed passes over a large "
+              "archive cause the app to get blocked. Leave off for the "
+              "fastest behavior.",
+        "vi": "Khi bật, các thao tác chạm vào nhiều file chạy theo nhịp "
+              "số file mỗi giây đặt bên dưới thay vì hết tốc lực: đối "
+              "chiếu file đã quét và nâng cấp lịch sử khi quét tiếp, và "
+              "xóa file (dọn cache/thư mục tạm). Dùng khi chạy hết tốc "
+              "lực trên kho lớn khiến phần mềm bị block. Tắt để chạy "
+              "nhanh nhất.",
+    },
+    "lbl_scan_stat_rate": {
+        "en": "Files re-checked per second:",
+        "vi": "Số file đối chiếu mỗi giây:"
+    },
+    "tooltip_scan_stat_rate": {
+        "en": "1–50000. Lower values reduce disk load while continuing a "
+              "scan of a large archive; higher values re-check faster.",
+        "vi": "Từ 1 đến 50000. Giá trị nhỏ giúp giảm tải đĩa khi quét "
+              "tiếp kho lớn; giá trị lớn đối chiếu nhanh hơn.",
+    },
+    "lbl_history_bump_rate": {
+        "en": "History entries upgraded per second:",
+        "vi": "Số mục nâng cấp lịch sử mỗi giây:"
+    },
+    "tooltip_history_bump_rate": {
+        "en": "1–50000. Lower values reduce disk load while upgrading "
+              "scan history on a large archive; higher values upgrade "
+              "faster.",
+        "vi": "Từ 1 đến 50000. Giá trị nhỏ giúp giảm tải đĩa khi nâng "
+              "cấp lịch sử của kho lớn; giá trị lớn nâng cấp nhanh hơn.",
+    },
+    "btn_reset_rate_limit": {
+        "en": "Reset to defaults",
+        "vi": "Khôi phục mặc định"
     },
     "chk_export": {
         "en": "Word export",

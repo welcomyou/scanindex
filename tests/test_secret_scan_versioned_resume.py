@@ -2049,3 +2049,44 @@ assert summary2.get("scanned") == 1
 print("D2-STALE-FULL-RESCAN-OK")
 """ % {"repo": os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))}
     _run_worker_scenario_script(script)
+
+
+def test_worker_resume_paces_stat_and_history_bump(qapp, tmp_path, monkeypatch) -> None:
+    """Hai điểm cắm pacing phải chạy trong lượt resume thật: wait_scan_stat
+    (đối chiếu file đã quét với đĩa) và wait_history_bump (nâng cấp lịch sử).
+    Thay hai hàm bằng stub đếm — test không ngủ thật, chỉ chứng minh lời gọi
+    đứng đúng chỗ trong pha chuẩn bị."""
+    folder, paths = _mk_tree(tmp_path, 3)
+    prog = _seed_journal(folder, paths, {})  # cả 3 file ok, version cũ
+    prog.close()
+
+    calls = {"stat": 0, "bump": 0}
+
+    def fake_wait_scan_stat():
+        calls["stat"] += 1
+
+    def fake_wait_history_bump():
+        calls["bump"] += 1
+
+    monkeypatch.setattr(sfss.rate_limit, "wait_scan_stat", fake_wait_scan_stat)
+    monkeypatch.setattr(sfss.rate_limit, "wait_history_bump", fake_wait_history_bump)
+
+    def fake_scan(source_path, rel, file_work, first_page_only, cancel, log):
+        return []
+
+    monkeypatch.setattr(
+        sfss, "scan_one_file_for_secret_artifact", _artifact_scan(fake_scan)
+    )
+
+    screen = _screen(qapp)
+    decision = ResumeDecision(
+        ResumeDecision.RESUME,
+        prog=ssp.SecretScanProgress.load(folder, "fast"),
+    )
+    _run_sync(screen, folder, decision)
+
+    # Đối chiếu: TỪNG file done còn trên đĩa phải qua nhịp stat.
+    assert calls["stat"] >= len(paths), calls
+    # Nâng cấp lịch sử: registry trống (tmp mới) → từng file ok phải qua
+    # nhịp bump khi tạo entry kế thừa.
+    assert calls["bump"] >= len(paths), calls

@@ -524,6 +524,16 @@ QLineEdit:read-only {{
     background: {p["bg"]};
     color: {p["text_secondary"]};
 }}
+/* Ô nhập bị disable phải mờ rõ rệt so với ô thường (vd. các ô thông số
+ * "Giới hạn tốc độ" khi chưa bật công tắc). */
+QLineEdit:disabled, QSpinBox:disabled {{
+    background: {p["bg"]};
+    color: {p["text_muted"]};
+    border: 1px solid {p["border"]};
+}}
+QLabel:disabled {{
+    color: {p["text_muted"]};
+}}
 QComboBox {{
     background: {p["input"]};
     color: {p["text"]};

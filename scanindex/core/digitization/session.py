@@ -53,10 +53,13 @@ def cleanup_stale_temp_dirs() -> int:
 
     Targets every `./temp/<prefix>*` for prefixes in `_STALE_TEMP_PREFIXES` —
     currently archive sessions (Số hóa lưu trữ) and secret-file-scan runs.
-    Best-effort, never blocks startup: goes through ``slow_delete`` because a
-    crashed session can hold thousands of page-cache files, and deleting that
-    many files in one burst right at launch can get the app blocked. Returns
-    the number of dirs gone after the call.
+    Best-effort; goes through ``slow_delete`` because a crashed session can
+    hold thousands of page-cache files, and deleting that many files in one
+    burst right at launch can get the app blocked. With the "Giới hạn tốc
+    độ thao tác file" switch ON the tree is renamed to trash and deleted in
+    the background, so launch is not blocked; with the switch OFF (default)
+    deletion runs synchronously at full speed and this call waits until the
+    dirs are gone. Returns the number of dirs gone after the call.
     """
     base = os.path.join(os.getcwd(), "temp")
     # Rác còn sót từ lần chạy trước (app đóng giữa chừng khi janitor đang xóa).
@@ -321,10 +324,11 @@ class ArchiveSession:
     def cleanup_temp(self) -> None:
         """Remove the per-session temp dir. Safe to call repeatedly."""
         if self._temp_root and os.path.isdir(self._temp_root):
-            # Không chặn caller: bật xóa chậm thì cả thư mục được dời sang rác
-            # rồi xóa dần ở nền. Caller có thể giữ session_id và tạo lại đúng
-            # đường dẫn này → chỉ xóa những gì có NGAY LÚC NÀY, không xóa tại
-            # chỗ mù.
+            # Bật "Giới hạn tốc độ thao tác file": không chặn caller — cả
+            # thư mục được dời sang rác rồi xóa dần ở nền. Tắt (mặc định):
+            # xóa ngay tại chỗ full tốc, caller đợi xóa xong. Caller có thể
+            # giữ session_id và tạo lại đúng đường dẫn này → chỉ xóa những
+            # gì có NGAY LÚC NÀY, không xóa tại chỗ mù.
             slow_delete.rmtree_async(self._temp_root, inplace_fallback=True)
         self._temp_root = None
 

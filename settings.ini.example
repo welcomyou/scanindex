@@ -2,14 +2,29 @@
 language = vi
 ; Giao diện: dark (mặc định) hoặc light. Đổi xong khởi động lại app để áp dụng.
 theme = dark
-; SlowDelete = giới hạn tốc độ xóa file (mặc định True). Phần mềm giới hạn số
-; file xóa mỗi giây và dọn cache/temp ở nền theo nhịp đó, để không bị block
-; khi xóa nhiều file dồn dập. SlowDeleteRate = số file xóa tối đa mỗi giây
-; (1–1000, mặc định 20); vẫn bị block thì giảm, xóa chậm quá thì tăng.
-; Biến môi trường SCANINDEX_SLOW_DELETE=0/1 và SCANINDEX_SLOW_DELETE_RATE
-; (nếu đặt) override hai key này.
-slowdelete = True
-slowdeleterate = 20
+; LƯU Ý: SlowDelete/SlowDeleteRate là key của bản cũ, bản mới BỎ QUA hoàn
+; toàn. Cấu hình giới hạn tốc độ (gồm cả xóa file) đã chuyển xuống mục
+; [RateLimit]; công tắc mặc định TẮT cho mọi người — full tốc, ai bị block
+; thì tự vào tab Cài đặt bật.
+
+[RateLimit]
+; Enabled = giới hạn tốc độ các thao tác chạm vào nhiều file: đối chiếu file
+; đã quét và nâng cấp lịch sử khi "quét tiếp" ở màn "Rà soát file mật", và
+; xóa file (dọn cache/temp). Mặc định False cho mọi người — chạy hết tốc
+; lực, nhanh nhất. Bật khi phần mềm bị block; các thao tác chạy theo nhịp
+; số file mỗi giây đặt bên dưới.
+; Biến môi trường SCANINDEX_RATE_LIMIT=0/1, SCANINDEX_SCAN_STAT_RATE và
+; SCANINDEX_HISTORY_BUMP_RATE (nếu đặt) override các key tương ứng; nhịp xóa
+; file còn chịu SCANINDEX_SLOW_DELETE / SCANINDEX_SLOW_DELETE_RATE như cũ.
+enabled = False
+; Số file đối chiếu tối đa mỗi giây (1–50000, mặc định 2000; kho 300k file
+; đối chiếu hết ~2,5 phút).
+scanstatrate = 2000
+; Số mục nâng cấp lịch sử tối đa mỗi giây (1–50000, mặc định 1000).
+historybumprate = 1000
+; Số file xóa tối đa mỗi giây (1–1000, mặc định 20); vẫn bị block thì giảm,
+; xóa chậm quá thì tăng.
+deleterate = 20
 
 [OCR]
 waitperpage = 1
@@ -56,7 +71,8 @@ maxfileworkers = 2
 ;   SECRET_SCAN_STREAM_CHUNK        — nhóm chuẩn bị trang Tìm kỹ
 ;                                     (khởi điểm min(16, số worker))
 ;   SECRET_SCAN_MAX_FILE_WORKERS    — override MaxFileWorkers
-;   DIRECT_OCR_MAXTASKSPERCHILD     — recycle worker sau N task (100)
+;   DIRECT_OCR_MAXTASKSPERCHILD     — recycle worker OCR sau N trang
+;                                     (mặc định 100; "off" tắt recycle)
 ; Từ build có admission (xem IMPLEMENTATION_REPORT_unified_ocr_pool_admission):
 ;   OCRTOOL_GLOBAL_IN_FLIGHT_PAGES  — trần TỔNG trang đang chạy toàn app
 ;                                     (mặc định = số worker pool)

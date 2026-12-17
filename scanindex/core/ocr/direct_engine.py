@@ -126,7 +126,10 @@ _mp_pool_lock = threading.Lock()
 # Recycle a worker after this many tasks (guards against native DLL leaks).
 # Default unchanged; env override exists for long-run leak/RSS measurement
 # only — benchmark before changing the default (higher values trade RSS
-# containment for per-process warm-up).
+# containment for per-process warm-up). Đã thử nâng 1000 (review HEU_AEGIS):
+# revert vì chưa có số đo RSS và recycle chỉ diễn ra sau pha chuẩn bị —
+# không đụng giai đoạn app bị chặn. Nếu muốn thử lại: đo RSS theo
+# temp/internal-docs/PLAN_ocr_pool_max_throughput_2026-10-21.md rồi hẵng đổi.
 # Giá trị tắt tường minh (B7 — PLAN v5.1 §4.5-B.1): "off"/"none"/"disabled"/
 # "0"/"-1" → None = KHÔNG recycle. Parser trước đây ép max(1, env) nên không
 # thể tắt; sentinel này ánh xạ sang None ngay tại Pool constructor.

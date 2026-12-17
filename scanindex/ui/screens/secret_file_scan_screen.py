@@ -87,6 +87,7 @@ from scanindex.ui.theme import (
 )
 from scanindex.infra import translations
 from scanindex.infra import slow_delete
+from scanindex.infra import rate_limit
 
 
 SUPPORTED_EXTS = {".pdf", ".png", ".jpg", ".jpeg", ".doc", ".docx"}
@@ -4477,9 +4478,10 @@ class SecretFileScanScreen(ScreenContent):
         # Lượt "Sao chép file mật" đang chạy (một lượt mỗi lần, nền thread).
         self._copy_running = False
         # PDF tạm cho preview chỉ là cache phiên — xoá sạch của lần chạy trước.
-        # Qua slow_delete: cả thư mục được dời sang rác rồi xóa dần ở nền (lượt
-        # quét lớn để lại hàng nghìn file; xóa dồn dập lúc mở màn hình dễ khiến
-        # app bị block).
+        # Qua slow_delete: bật "Giới hạn tốc độ thao tác file" thì cả thư mục
+        # được dời sang rác rồi xóa dần ở nền (lượt quét lớn để lại hàng
+        # nghìn file; xóa dồn dập lúc mở màn hình dễ khiến app bị block);
+        # tắt (mặc định) thì xóa ngay tại chỗ full tốc — lời gọi đợi xóa xong.
         slow_delete.rmtree_async(
             os.path.join(get_base_dir(), "temp", "secret_scan_preview")
         )
@@ -6071,6 +6073,10 @@ class SecretFileScanScreen(ScreenContent):
             _requeue_total = len(_requeue_iter)
             _requeue_t0 = time.perf_counter()
             _requeue_next = 25_000
+            # Trạng thái UI theo THỜI GIAN (~1 giây/lần) thay vì theo số file:
+            # với rate thấp, mốc 25k file cách nhau hàng chục giây → thanh
+            # trạng thái đứng yên như treo. Log vẫn theo mốc 25k để không spam.
+            _requeue_status_at = time.perf_counter() + 1.0
             for _requeue_i, rel_done in enumerate(_requeue_iter, start=1):
                 if _requeue_i > _requeue_next:
                     _requeue_next += 25_000
@@ -6079,6 +6085,9 @@ class SecretFileScanScreen(ScreenContent):
                         f"{_requeue_total} "
                         f"({time.perf_counter() - _requeue_t0:.1f}s)"
                     )
+                _now = time.perf_counter()
+                if _now >= _requeue_status_at:
+                    _requeue_status_at = _now + 1.0
                     self._status_changed.emit(
                         f"Đang đối chiếu file đã quét với đĩa "
                         f"({_requeue_i}/{_requeue_total})..."
@@ -6094,6 +6103,10 @@ class SecretFileScanScreen(ScreenContent):
                 )
                 if hit_done is None:
                     continue  # file không còn trên đĩa — bỏ qua như cũ
+                # Giới hạn nhịp đọc trạng thái khi bật RateLimit: kho lớn
+                # stat hàng chục nghìn file/giây dồn dập dễ khiến app bị
+                # block đột ngột (mặc định tắt — chạy hết tốc lực).
+                rate_limit.wait_scan_stat()
                 try:
                     st_done = os.stat(hit_done[1])
                 except OSError:
@@ -6217,6 +6230,8 @@ class SecretFileScanScreen(ScreenContent):
                 _mig_total = len(_mig_iter)
                 _mig_t0 = time.perf_counter()
                 _mig_next = 25_000
+                # Trạng thái UI theo thời gian như vòng đối chiếu phía trên.
+                _mig_status_at = time.perf_counter() + 1.0
                 for _mig_i, rel in enumerate(_mig_iter, start=1):
                     if _mig_i > _mig_next:
                         _mig_next += 25_000
@@ -6224,6 +6239,9 @@ class SecretFileScanScreen(ScreenContent):
                             f"[prep] nâng cấp lịch sử: {_mig_i}/{_mig_total} "
                             f"file ({time.perf_counter() - _mig_t0:.1f}s)"
                         )
+                    _now = time.perf_counter()
+                    if _now >= _mig_status_at:
+                        _mig_status_at = _now + 1.0
                         self._status_changed.emit(
                             f"Đang nâng cấp lịch sử quét "
                             f"({_mig_i}/{_mig_total})..."
@@ -6254,6 +6272,7 @@ class SecretFileScanScreen(ScreenContent):
                         # hỏng/mất): kế thừa với fingerprint HIỆN TẠI — mốc
                         # người dùng chấp nhận kế thừa, không phải bằng chứng
                         # file chưa đổi (R4). File skip không được kế thừa.
+                        rate_limit.wait_history_bump()
                         try:
                             st = os.stat(path)
                         except OSError:

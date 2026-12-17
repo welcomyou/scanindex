@@ -5,14 +5,17 @@ chặn đột ngột. Đo thực tế: các đường dẫn dọn cache của ap
 10.000 file/giây, nên dọn cache sau crash hay xóa hàng loạt file mật đều rơi
 vào trường hợp này.
 
-Khi bật "xóa chậm" (mặc định), mọi thao tác xóa của app đi qua MỘT bucket chung
+Khi bật "xóa chậm", mọi thao tác xóa của app đi qua MỘT bucket chung
 của toàn tiến trình: nhiều luồng cùng xóa vẫn cộng dồn vào một nhịp. Cây thư
 mục lớn không bị xóa tại chỗ ngay: cả thư mục được đổi tên sang thư mục rác
 (một thao tác, bất kể bên trong có bao nhiêu file) rồi janitor ở nền xóa dần.
 
-Cấu hình: ``[General] SlowDelete`` / ``SlowDeleteRate`` trong settings.ini
-(tab Cài đặt), hoặc biến môi trường ``SCANINDEX_SLOW_DELETE`` /
-``SCANINDEX_SLOW_DELETE_RATE`` khi đo đạc/xử sự cố.
+Bật/tắt và nhịp xóa nằm chung mục ``[RateLimit]`` (Enabled / DeleteRate)
+với các nhịp kiểm tra file khác — tab Cài đặt, một công tắc duy nhất,
+mặc định TẮT: chạy full tốc; người dùng bị block thì vào bật. Key legacy
+``[General] SlowDelete`` / ``SlowDeleteRate`` của bản cũ bị bỏ qua.
+Biến môi trường ``SCANINDEX_SLOW_DELETE`` / ``SCANINDEX_SLOW_DELETE_RATE``
+(nếu đặt) đè mọi nguồn — dùng khi đo đạc/xử sự cố.
 """
 from __future__ import annotations
 
@@ -31,9 +34,6 @@ logger = logging.getLogger(__name__)
 
 ENV_ENABLED = "SCANINDEX_SLOW_DELETE"
 ENV_RATE = "SCANINDEX_SLOW_DELETE_RATE"
-SECTION = "General"
-KEY_ENABLED = "SlowDelete"
-KEY_RATE = "SlowDeleteRate"
 
 # 20 file/giây là điểm xuất phát, hiệu chỉnh trên máy thật qua tab Cài đặt
 # hoặc biến môi trường.
@@ -76,18 +76,21 @@ def _env() -> tuple[str | None, str | None]:
 
 
 def _read_ini() -> tuple[bool | None, int | None]:
-    """Đọc ``[General] SlowDelete`` / ``SlowDeleteRate``; ``(None, None)``
-    nghĩa là không có/không đọc được."""
+    """Đọc bật/nhịp xóa từ mục ``[RateLimit]`` (Enabled + DeleteRate — cùng
+    một công tắc "Giới hạn tốc độ thao tác file" trên tab Cài đặt điều khiển
+    cả nhịp xóa lẫn nhịp kiểm tra file); ``(None, None)`` nghĩa là không có
+    mục này/không đọc được. Key legacy ``[General] SlowDelete`` của bản cũ
+    bị bỏ qua hoàn toàn — công tắc mặc định tắt cho mọi người."""
     try:
         from scanindex.infra.data_versioning import get_active_settings_path
         path = get_active_settings_path()
         if not os.path.isfile(path):
             return None, None
         parser = configparser.ConfigParser()
-        if not parser.read(path, encoding="utf-8") or SECTION not in parser:
+        if not parser.read(path, encoding="utf-8") or "RateLimit" not in parser:
             return None, None
-        enabled = parser.getboolean(SECTION, KEY_ENABLED, fallback=None)
-        raw_rate = parser.get(SECTION, KEY_RATE, fallback=None)
+        enabled = parser.getboolean("RateLimit", "Enabled", fallback=None)
+        raw_rate = parser.get("RateLimit", "DeleteRate", fallback=None)
         rate = None if raw_rate is None or not raw_rate.strip() else clamp_rate(raw_rate)
         return enabled, rate
     except Exception:
@@ -97,7 +100,9 @@ def _read_ini() -> tuple[bool | None, int | None]:
 def settings() -> tuple[bool, int]:
     """``(bật, số file xóa tối đa mỗi giây)`` đang hiệu lực.
 
-    Thứ tự ưu tiên: biến môi trường > ``configure()`` > settings.ini > mặc định.
+    Thứ tự ưu tiên: biến môi trường > ``configure()`` > settings.ini > mặc
+    định. Mặc định TẮT — full tốc; người dùng bị block thì bật trong tab
+    Cài đặt (công tắc "Giới hạn tốc độ thao tác file").
     """
     global _env_seen, _resolved
     env = _env()
@@ -108,7 +113,7 @@ def settings() -> tuple[bool, int]:
         if _resolved is not None:
             return _resolved
     ini_enabled, ini_rate = _read_ini()
-    enabled = True if ini_enabled is None else ini_enabled
+    enabled = bool(ini_enabled)
     rate = DEFAULT_RATE if ini_rate is None else ini_rate
     if _configured is not None:
         enabled, rate = _configured
